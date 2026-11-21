@@ -127,7 +127,7 @@ public class SyncService(
 
             cancellationToken,
 
-            nameSelector: d => d.Name);
+            uniqueKeySelector: d => d.Name);
 
     public Task FetchDocumentCategoryDeltas(CancellationToken cancellationToken = default)
         => FetchDeltas(
@@ -159,7 +159,7 @@ public class SyncService(
 
             cancellationToken,
 
-            nameSelector: dc => dc.Name);
+            uniqueKeySelector: dc => dc.Name);
 
     public Task FetchDocumentVersionDeltas(CancellationToken cancellationToken = default)
         => FetchDeltas(
@@ -179,6 +179,7 @@ public class SyncService(
             createFunc: (DocumentVersionSyncItem dv) => new DocumentVersion
             {
                 Id = dv.Id,
+                ContentHash = dv.ContentHash,
                 DocumentId = dv.DocumentId,
                 CreatedAt = dv.CreatedAt.DateTime,
                 UpdatedAt = dv.UpdatedAt.DateTime,
@@ -186,7 +187,10 @@ public class SyncService(
                 IsDeleted = dv.IsDeleted,
                 SyncStatus = SyncStatus.Synced
             },
-            cancellationToken);
+
+            cancellationToken,
+
+            uniqueKeySelector: dv => dv.ContentHash);
 
     public async Task FetchTicketDeltas(CancellationToken cancellationToken = default)
     {
@@ -702,7 +706,7 @@ public class SyncService(
         Action<TEntity, TSyncableModel> updateAction,
         Func<TSyncableModel, TEntity> createFunc,
         CancellationToken cancellationToken,
-        Func<TEntity, string>? nameSelector = null)
+        Func<TEntity, string>? uniqueKeySelector = null)
 
         where TEntity : class, ISyncableEntity
         where TSyncableModel : class, ISyncableModel
@@ -746,8 +750,8 @@ public class SyncService(
                 .Where(x => deltaIds.Contains(x.Id))
                 .ToDictionaryAsync(x => x.Id, cancellationToken);
 
-            Dictionary<string, TEntity> localUnsyncedNames = new(StringComparer.OrdinalIgnoreCase);
-            if (nameSelector is not null)
+            Dictionary<string, TEntity> localUnsyncedKeys = new(StringComparer.OrdinalIgnoreCase);
+            if (uniqueKeySelector is not null)
             {
                 var unsyncedRecords = await dbSet
                     .IgnoreQueryFilters()
@@ -757,10 +761,10 @@ public class SyncService(
 
                 foreach (var record in unsyncedRecords)
                 {
-                    var name = nameSelector(record)?.Trim();
+                    var name = uniqueKeySelector(record)?.Trim();
                     if (!string.IsNullOrWhiteSpace(name))
                     {
-                        localUnsyncedNames.TryAdd(name, record);
+                        localUnsyncedKeys.TryAdd(name, record);
                     }
                 }
             }
@@ -779,13 +783,13 @@ public class SyncService(
 
                     if (clientRecord.SyncStatus != SyncStatus.Synced) { continue; }
 
-                    if (nameSelector is not null)
+                    if (uniqueKeySelector is not null)
                     {
                         var serverMockup = createFunc(item);
-                        var incomingServerName = nameSelector(serverMockup)?.Trim();
+                        var incomingKey = uniqueKeySelector(serverMockup)?.Trim();
 
-                        if (!string.IsNullOrWhiteSpace(incomingServerName)
-                            && localUnsyncedNames.TryGetValue(incomingServerName, out var conflictingRecord)
+                        if (!string.IsNullOrWhiteSpace(incomingKey)
+                            && localUnsyncedKeys.TryGetValue(incomingKey, out var conflictingRecord)
                             && conflictingRecord.Id != item.Id)
                         {
                             continue;
@@ -802,11 +806,11 @@ public class SyncService(
 
                     var newRecord = createFunc(item);
 
-                    if (nameSelector is not null)
+                    if (uniqueKeySelector is not null)
                     {
-                        var newRecordName = nameSelector(newRecord)?.Trim();
-                        if (!string.IsNullOrWhiteSpace(newRecordName)
-                            && localUnsyncedNames.ContainsKey(newRecordName))
+                        var newRecordKey = uniqueKeySelector(newRecord)?.Trim();
+                        if (!string.IsNullOrWhiteSpace(newRecordKey)
+                            && localUnsyncedKeys.ContainsKey(newRecordKey))
                         {
                             continue;
                         }
