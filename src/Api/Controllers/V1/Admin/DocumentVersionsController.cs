@@ -88,7 +88,7 @@ public class DocumentVersionsController(
     [HttpPost]
     [Idempotent]
     [ProducesResponseType(typeof(CreateDocumentVersionResponse), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(Microsoft.AspNetCore.Mvc.ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<ActionResult<CreateDocumentVersionResponse>> Create(
@@ -116,6 +116,58 @@ public class DocumentVersionsController(
             HttpContext.RequestAborted);
 
         return base.Ok(new CreateDocumentVersionResponse([.. items.Select(i => i.Model)]));
+    }
+
+    /// <summary>
+    /// Generates a pre-signed, read-only cloud storage download URL for a specific document version.
+    /// </summary>
+    /// <remarks>
+    /// The generated URL grants temporary read access to the underlying file in cloud storage.
+    /// Set <paramref name="inline"/> to <c>true</c> to instruct browsers to preview supported file types (such as PDFs) inline rather than prompting a download.
+    /// </remarks>
+    /// <param name="id">The unique identifier of the document version.</param>
+    /// <param name="inline">Whether the browser should attempt to display the file inline instead of downloading it as an attachment.</param>
+    /// <response code="200">Returned when the download URL is successfully generated.</response>
+    /// <response code="401">Returned when the user is not authenticated.</response>
+    /// <response code="403">Returned when the user is not authorized to access this resource.</response>
+    /// <response code="404">Returned when no active document version exists with the specified identifier.</response>
+    [HttpGet("{id:guid}/download-url")]
+    [ProducesResponseType(typeof(DownloadUrlResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<DownloadUrlResponse>> GetDownloadUrl(
+        Guid id,
+        [FromQuery] bool inline = false)
+    {
+        var version = await versionRepository.Find(
+            dv => dv.ExternalId == id,
+            includes: [nameof(DocumentVersion.Document)],
+            cancellationToken: HttpContext.RequestAborted);
+        if (version is null || version.IsDeleted)
+        {
+            return NotFound();
+        }
+
+        string? friendlyFileName = null;
+        if (!string.IsNullOrWhiteSpace(version.Document?.Name))
+        {
+            var sanitizedTitle = string.Concat(
+                version.Document.Name.Split(Path.GetInvalidFileNameChars())).Trim();
+
+            if (!string.IsNullOrWhiteSpace(sanitizedTitle))
+            {
+                friendlyFileName = $"{sanitizedTitle} - {version.CreatedAt:yyyy-MM-dd}";
+            }
+        }
+
+        var url = fileStorageService.GenerateDownloadUrl(
+            new FileDto(version.FileId, version.FileType),
+            _fileStorageOptions.DocumentsContainerName,
+            friendlyFileName,   
+            inline);
+
+        return Ok(new DownloadUrlResponse(url));
     }
 
     /// <summary>

@@ -19,6 +19,45 @@ public class FileStorageService(
     readonly static FileExtensionContentTypeProvider _contentTypeProvider = new();
     readonly FileStorageOptions _fileStorageOptions = fileStorageOptions.Value;
 
+    public string GenerateDownloadUrl(
+         FileDto file,
+         string containerName,
+         string? downloadFileName = null,
+         bool inline = false)
+    {
+        var containerClient = blobServiceClient.GetBlobContainerClient(containerName);
+        var extension = GetExtensionFromMime(file.Type);
+        var blobName = $"{file.Id}{extension}";
+        var blobClient = containerClient.GetBlobClient(blobName);
+
+        var sasBuilder = new BlobSasBuilder
+        {
+            BlobContainerName = containerName,
+            BlobName = blobClient.Name,
+            ContentType = file.Type,
+            ExpiresOn = timeProvider.GetUtcNow().AddMinutes(_fileStorageOptions.DownloadUrlTTLMinutes),
+            Resource = "b",            
+        };
+
+        if (!string.IsNullOrWhiteSpace(downloadFileName))
+        {
+            var safeFileName = Path.HasExtension(downloadFileName)
+                ? downloadFileName
+                : $"{downloadFileName}{extension}";
+
+            var dispositionType = inline ? "inline" : "attachment";
+            var asciiFallback = safeFileName.Replace("\"", "\\\"");
+            var encodedFileName = Uri.EscapeDataString(safeFileName);
+
+            sasBuilder.ContentDisposition =
+                $"{dispositionType}; filename=\"{asciiFallback}\"; filename*=UTF-8''{encodedFileName}";
+        }
+
+        sasBuilder.SetPermissions(BlobSasPermissions.Read);
+
+        return blobClient.GenerateSasUri(sasBuilder).ToString();
+    }
+
     public IReadOnlyDictionary<Guid, string> GenerateUploadUrls(
         IReadOnlyCollection<FileDto> files,
         string containerName)
