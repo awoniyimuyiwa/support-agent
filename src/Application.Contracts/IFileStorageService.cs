@@ -17,14 +17,16 @@ public interface IFileStorageService
     /// Executes a post-upload security inspection by verifying actual file sizes and scanning structural magic byte sequences.
     /// Automatically purges any files that violate configured restrictions or contain corrupted signatures.
     /// </summary>
-    /// <param name="file">The file metadata instance to match and evaluate.</param>
+    /// <param name="file">The metadata of the file to validate</param>
+    /// <param name="expectedContentHash">The expected SHA-256 hash of the file content.</param>
     /// <param name="containerName">The target cloud blob storage container hosting the uploaded data.</param>
     /// <param name="cancellationToken">A token to monitor for operation cancellation requests.</param>
     /// <returns>True if the file completely satisfies all security, size, and header constraints; otherwise, false.</returns>
     Task<bool> Validate(
-        FileDto file,
-        string containerName,
-        CancellationToken cancellationToken = default);
+         FileDto file,
+         string expectedContentHash,
+         string containerName,
+         CancellationToken cancellationToken = default);
 }
 
 public record FileDto(

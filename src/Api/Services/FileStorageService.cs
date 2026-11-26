@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.Options;
 using System.Collections.ObjectModel;
 using System.Net.Mime;
+using System.Security.Cryptography;
 
 namespace Api.Services;
 
@@ -15,6 +16,7 @@ public class FileStorageService(
     IOptions<FileStorageOptions> fileStorageOptions,
     TimeProvider timeProvider) : IFileStorageService
 {
+    readonly static FileExtensionContentTypeProvider _contentTypeProvider = new();
     readonly FileStorageOptions _fileStorageOptions = fileStorageOptions.Value;
 
     public IReadOnlyDictionary<Guid, string> GenerateUploadUrls(
@@ -54,17 +56,19 @@ public class FileStorageService(
 
     public async Task<bool> Validate(
         FileDto file,
+        string expectedContentHash,
         string containerName,
         CancellationToken cancellationToken = default)
     {
-        if (!Contracts.Constants.AllowedFileTypes.Contains(file.Type, StringComparer.OrdinalIgnoreCase)) 
-        { 
-            return false; 
+        if (string.IsNullOrWhiteSpace(expectedContentHash) ||
+            !Contracts.Constants.AllowedFileTypes.Contains(file.Type, StringComparer.OrdinalIgnoreCase))
+        {
+            return false;
         }
 
         var containerClient = blobServiceClient.GetBlobContainerClient(containerName);
-        string blobName = $"{file.Id}{GetExtensionFromMime(file.Type)}";
-        var blobClient = containerClient.GetBlobClient(blobName);
+        var blobClient = containerClient.GetBlobClient(GetBlobName(file));
+
         if (!await blobClient.ExistsAsync(cancellationToken))
         {
             return false;
@@ -79,22 +83,27 @@ public class FileStorageService(
             return false;
         }
 
-        // 16 bytes is more than enough to capture the 4-5 byte headers securely
         const int sampleSize = 16;
 
-        using var stream = await blobClient.OpenReadAsync(
-            new BlobOpenReadOptions(allowModifications: false)
-            {
-                BufferSize = sampleSize
-            },
-            cancellationToken: cancellationToken);
+        await using var stream = await blobClient.OpenReadAsync(
+            new BlobOpenReadOptions(allowModifications: false),
+            cancellationToken);
 
         byte[] buffer = new byte[sampleSize];
         int bytesRead = await stream.ReadAsync(buffer, cancellationToken);
 
-        // Enforce 5 byte minimum requirements for pattern match indexing
-        if (bytesRead < 5 || 
-            !IsValidFileContent(buffer, bytesRead, file.Type))
+        if (bytesRead < 5 || !IsValidFileContent(buffer, bytesRead, file.Type))
+        {
+            await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
+            return false;
+        }
+
+        stream.Position = 0;
+
+        var hashBytes = await SHA256.HashDataAsync(stream, cancellationToken);
+        var actualContentHash = Convert.ToHexStringLower(hashBytes);
+
+        if (!string.Equals(actualContentHash, expectedContentHash.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
             return false;
@@ -102,6 +111,9 @@ public class FileStorageService(
 
         return true;
     }
+
+    private static string GetBlobName(FileDto file) =>
+        $"{file.Id}{GetExtensionFromMime(file.Type)}";
 
     private static bool IsValidFileContent(
         byte[] buffer, 
@@ -137,12 +149,12 @@ public class FileStorageService(
 
     private static string GetExtensionFromMime(string type)
     {
-        if (string.IsNullOrWhiteSpace(type)) return string.Empty;
+        if (string.IsNullOrWhiteSpace(type))
+        {
+            return string.Empty;
+        }
 
-        var provider = new FileExtensionContentTypeProvider();
-
-        // Query the internal dictionary mappings directly for a match
-        return provider.Mappings
+        return _contentTypeProvider.Mappings
             .FirstOrDefault(kvp => string.Equals(kvp.Value, type.Trim(), StringComparison.OrdinalIgnoreCase))
             .Key ?? string.Empty;
     }
