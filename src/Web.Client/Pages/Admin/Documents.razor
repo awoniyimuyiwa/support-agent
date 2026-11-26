@@ -240,7 +240,10 @@
                     <div class="modal-body py-4">
                         <div class="mb-3">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Name</label>
-                            <InputText class="form-control" placeholder="e.g., Q4 Financial Framework Schema" @bind-Value="_inputModel.Name" />
+                            <InputText @bind-Value="_inputModel.Name"
+                                       @oninput="e => _inputModel.Name = e.Value?.ToString() ?? string.Empty"
+                                       class="form-control"
+                                       placeholder="e.g., Q4 Financial Framework Schema" />
                             <ValidationMessage For="() => _inputModel.Name" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
 
@@ -276,9 +279,17 @@
 
                     <div class="modal-footer bg-light border-0">
                         <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUploadModal">Cancel</button>
-                        <button type="submit" class="btn btn-primary fw-semibold px-4"
-                                disabled="@(!_documentEditedId.HasValue && (_selectedBrowserFile is null || !string.IsNullOrWhiteSpace(_fileValidationError)))">
-                            <span class="bi bi-check-circle-fill me-1"></span> Save
+                        <button type="submit"
+                                class="btn btn-primary fw-semibold px-4"
+                                disabled="@IsSaveDisabled">
+                            @if (_isSubmitting)
+                            {
+                                <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> @:Saving...
+                            }
+                            else
+                            {
+                                <span class="bi bi-check-circle-fill me-1"></span> @:Save
+                            }
                         </button>
                     </div>
                 </EditForm>
@@ -344,6 +355,8 @@
     private Dictionary<Guid, string> _latestVersionMap = new();
     private DocumentFilterModel _filter = new();
     private DocumentModel _inputModel = new();
+    private DocumentModel? _originalModel;
+
     private IBrowserFile? _selectedBrowserFile;
     private string? _fileValidationError;
 
@@ -351,6 +364,7 @@
 
     private bool _showUploadModal;
     private Guid? _documentEditedId;
+    private bool _isSubmitting;
 
     private bool _showDeleteModal;
     private Document? _docToDelete;
@@ -360,6 +374,17 @@
 
     private EditContext? _editContext;
     private ValidationMessageStore? _messageStore;
+
+    private bool HasChanges =>
+         _originalModel is not null
+         && (!string.Equals(_inputModel.Name.Trim(), _originalModel.Name.Trim(), StringComparison.Ordinal)
+             || !string.Equals(_inputModel.DocumentCategoryId, _originalModel.DocumentCategoryId, StringComparison.Ordinal));
+
+    private bool IsSaveDisabled =>
+        _isSubmitting
+        || !HasChanges
+        || !string.IsNullOrWhiteSpace(_fileValidationError)
+        || (!_documentEditedId.HasValue && _selectedBrowserFile is null);
 
     public void Dispose()
     {
@@ -537,6 +562,7 @@
     {
         _documentEditedId = null;
         _inputModel = new DocumentModel();
+        _originalModel = new DocumentModel();
         _selectedBrowserFile = null;
         _fileValidationError = null;
 
@@ -550,12 +576,19 @@
     private void OpenEditModal(Document doc)
     {
         _documentEditedId = doc.Id;
+
         _inputModel = new DocumentModel
         {
             Name = doc.Name,
             DocumentCategoryId = doc.DocumentCategoryId.ToString(),
             ConcurrencyStamp = doc.ConcurrencyStamp,
             LocalConcurrencyStamp = doc.LocalConcurrencyStamp
+        };
+
+        _originalModel = new DocumentModel
+        {
+            Name = doc.Name,
+            DocumentCategoryId = doc.DocumentCategoryId.ToString()
         };
 
         _selectedBrowserFile = null;
@@ -593,107 +626,123 @@
 
     private async Task Save()
     {
-        if (_editContext is null || !_editContext.Validate()) return;
-
-        var trimmedName = _inputModel.Name.Trim();
-
-        using var context = await DbContextFactory.CreateDbContextAsync();
-
-        var nameExists = await context.Documents
-            .AnyAsync(d => d.Name == trimmedName
-                        && !d.IsDeleted
-                        && d.Id != _documentEditedId);
-        if (nameExists)
+        if (IsSaveDisabled
+            || _editContext is null
+            || !_editContext.Validate())
         {
-            var fieldIdentifier = new FieldIdentifier(_inputModel, nameof(_inputModel.Name));
-            _messageStore!.Clear(fieldIdentifier);
-            _messageStore!.Add(fieldIdentifier, "A document with this name already exists.");
-            _editContext.NotifyValidationStateChanged();
             return;
         }
 
-        var now = TimeProvider.GetUtcNow().DateTime;
-
-        if (_documentEditedId.HasValue)
+        _isSubmitting = true;
+        try
         {
-            var existingDoc = await context.Documents.FindAsync(_documentEditedId.Value);
+            var trimmedName = _inputModel.Name.Trim();
 
-            if (existingDoc is null
-                || existingDoc.IsDeleted
-                || existingDoc.ConcurrencyStamp != _inputModel.ConcurrencyStamp
-                || existingDoc.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            var nameExists = await context.Documents
+                .AnyAsync(d => d.Name == trimmedName
+                            && !d.IsDeleted
+                            && d.Id != _documentEditedId);
+            if (nameExists)
             {
-                ShowConcurrencyError();
+                var fieldIdentifier = new FieldIdentifier(_inputModel, nameof(_inputModel.Name));
+                _messageStore!.Clear(fieldIdentifier);
+                _messageStore!.Add(fieldIdentifier, "A document with this name already exists.");
+                _editContext.NotifyValidationStateChanged();
                 return;
             }
 
-            // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
-            var entry = context.Entry(existingDoc);
-            entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
-            entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
-            existingDoc.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+            var now = TimeProvider.GetUtcNow().DateTime;
 
-            existingDoc.Name = trimmedName;
-            existingDoc.DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId);
-            existingDoc.UpdatedAt = now;
-            existingDoc.SerializedErrors = null;
-
-            // Keep PendingInsert if it hasn't been created on the server yet; otherwise mark PendingUpdate
-            if (existingDoc.SyncStatus != SyncStatus.PendingInsert)
+            if (_documentEditedId.HasValue)
             {
-                existingDoc.SyncStatus = SyncStatus.PendingUpdate;
+                var existingDoc = await context.Documents.FindAsync(_documentEditedId.Value);
+
+                if (existingDoc is null
+                    || existingDoc.IsDeleted
+                    || existingDoc.ConcurrencyStamp != _inputModel.ConcurrencyStamp
+                    || existingDoc.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(existingDoc);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
+                existingDoc.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                existingDoc.Name = trimmedName;
+                existingDoc.DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId);
+                existingDoc.UpdatedAt = now;
+                existingDoc.SerializedErrors = null;
+
+                // Keep PendingInsert if it hasn't been created on the server yet; otherwise mark PendingUpdate
+                if (existingDoc.SyncStatus != SyncStatus.PendingInsert)
+                {
+                    existingDoc.SyncStatus = SyncStatus.PendingUpdate;
+                }
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
             }
-
-            try
+            else
             {
+                // Create
+                if (_selectedBrowserFile is null || !string.IsNullOrWhiteSpace(_fileValidationError))
+                {
+                    return;
+                }
+
+                var documentId = Guid.NewGuid();
+                var (version, error) = await _selectedBrowserFile.ComputeAndCreateVersion(
+                    context.DocumentVersions,
+                    documentId);
+
+                if (!string.IsNullOrWhiteSpace(error) || version is null)
+                {
+                    _fileValidationError = error;
+                    return;
+                }
+
+                version.CreatedAt = now;
+                version.UpdatedAt = now;
+                version.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                var document = new Document
+                {
+                    Id = documentId,
+                    Name = trimmedName,
+                    DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId),
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    IsDeleted = false,
+                    LocalConcurrencyStamp = Guid.NewGuid().ToString(),
+                    SyncStatus = SyncStatus.PendingInsert
+                };
+
+                context.Documents.Add(document);
+                context.DocumentVersions.Add(version);
                 await context.SaveChangesAsync();
             }
-            catch (DbUpdateConcurrencyException)
-            {
-                ShowConcurrencyError();
-                return;
-            }
+
+            CloseUploadModal();
+            _filter.Reset();
+            await ApplyFilter();
         }
-        else
+        finally
         {
-            // Create
-            if (_selectedBrowserFile is null || !string.IsNullOrWhiteSpace(_fileValidationError)) return;
-
-            var documentId = Guid.NewGuid();
-            var (version, error) = await _selectedBrowserFile.ComputeAndCreateVersion(
-                context.DocumentVersions,
-                documentId);
-
-            if (!string.IsNullOrWhiteSpace(error) || version is null)
-            {
-                _fileValidationError = error;
-                return;
-            }
-
-            version.CreatedAt = now;
-            version.UpdatedAt = now;
-            version.LocalConcurrencyStamp = Guid.NewGuid().ToString();
-
-            var document = new Document
-            {
-                Id = documentId,
-                Name = trimmedName,
-                DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId),
-                CreatedAt = now,
-                UpdatedAt = now,
-                IsDeleted = false,
-                LocalConcurrencyStamp = Guid.NewGuid().ToString(),
-                SyncStatus = SyncStatus.PendingInsert
-            };
-
-            context.Documents.Add(document);
-            context.DocumentVersions.Add(version);
-            await context.SaveChangesAsync();
+            _isSubmitting = false;
         }
-
-        CloseUploadModal();
-        _filter.Reset();
-        await ApplyFilter();
     }
 
     private async Task ResetPage()
@@ -769,5 +818,7 @@
         _selectedBrowserFile = null;
         _editContext = null;
         _messageStore = null;
+        _originalModel = null;
+        _isSubmitting = false;
     }
 }

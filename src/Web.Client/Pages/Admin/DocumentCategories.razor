@@ -183,21 +183,35 @@
                     <div class="modal-body py-4">
                         <div class="mb-3">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Name</label>
-                            <InputText @bind-Value="_inputModel.Name" class="form-control" placeholder="Enter category descriptive header" />
+                            <InputText @bind-Value="_inputModel.Name"
+                                       @oninput="e => _inputModel.Name = e.Value?.ToString() ?? string.Empty"
+                                       class="form-control"
+                                       placeholder="Enter category descriptive header" />
                             <ValidationMessage For="@(() => _inputModel.Name)" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
 
                         <div class="mb-0">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Description</label>
-                            <InputTextArea @bind-Value="_inputModel.Description" class="form-control" rows="3" placeholder="Enter optional notes explaining file organization rules" />
+                            <InputTextArea @bind-Value="_inputModel.Description"
+                                           @oninput="e => _inputModel.Description = e.Value?.ToString() ?? string.Empty"
+                                           class="form-control" 
+                                           rows="3"
+                                           placeholder="Enter optional notes explaining file organization rules" />
                             <ValidationMessage For="@(() => _inputModel.Description)" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
                     </div>
 
                     <div class="modal-footer bg-light border-0">
                         <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUpsertModal">Cancel</button>
-                        <button type="submit" class="btn btn-primary fw-semibold px-4">
-                            <span class="bi bi-check-circle-fill me-1"></span> Save
+                        <button type="submit" class="btn btn-primary fw-semibold px-4" disabled="@(!HasChanges || _isSubmitting)">
+                            @if (_isSubmitting)
+                            {
+                                <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> @:Saving...
+                            }
+                            else
+                            {
+                                <span class="bi bi-check-circle-fill me-1"></span> @:Save
+                            }
                         </button>
                     </div>
                 </EditForm>
@@ -261,9 +275,11 @@
     private List<DocumentCategory> _categories = [];
 
     private DocumentCategoryModel _inputModel = new();
+    private DocumentCategoryModel? _originalModel;
 
     private bool _showUpsertModal;
     private Guid? _categoryEditedId;
+    private bool _isSubmitting;
 
     private bool _showDeleteModal;
     private DocumentCategory? _categoryToDelete;
@@ -275,6 +291,14 @@
 
     private EditContext? _editContext;
     private ValidationMessageStore? _messageStore;
+
+    private bool HasChanges =>
+        _originalModel is not null
+        && (!string.Equals(_inputModel.Name.Trim(), _originalModel.Name.Trim(), StringComparison.Ordinal)
+            || !string.Equals(
+                _inputModel.Description?.Trim() ?? string.Empty,
+                _originalModel.Description?.Trim() ?? string.Empty,
+                StringComparison.Ordinal));
 
     public void Dispose()
     {
@@ -401,6 +425,7 @@
     {
         _categoryEditedId = null;
         _inputModel = new DocumentCategoryModel();
+        _originalModel = new DocumentCategoryModel();
 
         _editContext = new EditContext(_inputModel);
         _messageStore = new ValidationMessageStore(_editContext);
@@ -414,12 +439,19 @@
     private void OpenEditModal(DocumentCategory category)
     {
         _categoryEditedId = category.Id;
+
         _inputModel = new DocumentCategoryModel
         {
             Name = category.Name,
             Description = category.Description,
             ConcurrencyStamp = category.ConcurrencyStamp,
             LocalConcurrencyStamp = category.LocalConcurrencyStamp
+        };
+
+        _originalModel = new DocumentCategoryModel
+        {
+            Name = category.Name,
+            Description = category.Description
         };
 
         _editContext = new EditContext(_inputModel);
@@ -455,90 +487,104 @@
 
     private async Task Save()
     {
-        if (_editContext is null || !_editContext.Validate()) return;
-
-        var trimmedName = _inputModel.Name.Trim();
-        var trimmedDescription = string.IsNullOrWhiteSpace(_inputModel.Description)
-            ? null
-            : _inputModel.Description.Trim();
-
-        using var context = await DbContextFactory.CreateDbContextAsync();
-
-        var nameExists = await context.DocumentCategories
-            .AnyAsync(dc => dc.Name == trimmedName
-                        && !dc.IsDeleted
-                        && dc.Id != _categoryEditedId);
-        if (nameExists)
+        if (_isSubmitting
+            || !HasChanges
+            || _editContext is null
+            || !_editContext.Validate())
         {
-            var fieldIdentifier = new FieldIdentifier(_inputModel, nameof(_inputModel.Name));
-            _messageStore!.Clear(fieldIdentifier);
-            _messageStore!.Add(fieldIdentifier, "A category with this name already exists.");
-            _editContext.NotifyValidationStateChanged();
             return;
         }
 
-        var now = TimeProvider.GetUtcNow().DateTime;
-
-        if (_categoryEditedId.HasValue)
+        _isSubmitting = true;
+        try
         {
-            var existingCategory = await context.DocumentCategories.FindAsync(_categoryEditedId.Value);
+            var trimmedName = _inputModel.Name.Trim();
+            var trimmedDescription = string.IsNullOrWhiteSpace(_inputModel.Description)
+                ? null
+                : _inputModel.Description.Trim();
 
-            if (existingCategory is null
-                || existingCategory.IsDeleted
-                || existingCategory.ConcurrencyStamp != _inputModel.ConcurrencyStamp
-                || existingCategory.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            var nameExists = await context.DocumentCategories
+                .AnyAsync(dc => dc.Name == trimmedName
+                            && !dc.IsDeleted
+                            && dc.Id != _categoryEditedId);
+            if (nameExists)
             {
-                ShowConcurrencyError();
+                var fieldIdentifier = new FieldIdentifier(_inputModel, nameof(_inputModel.Name));
+                _messageStore!.Clear(fieldIdentifier);
+                _messageStore!.Add(fieldIdentifier, "A category with this name already exists.");
+                _editContext.NotifyValidationStateChanged();
                 return;
             }
 
-            // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
-            var entry = context.Entry(existingCategory);
-            entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
-            entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
-            existingCategory.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+            var now = TimeProvider.GetUtcNow().DateTime;
 
-            existingCategory.Name = trimmedName;
-            existingCategory.Description = trimmedDescription;
-            existingCategory.UpdatedAt = now;
-            existingCategory.SerializedErrors = null;
-
-            // Keep PendingInsert if it hasn't been created on the server yet; otherwise mark PendingUpdate
-            if (existingCategory.SyncStatus != SyncStatus.PendingInsert)
+            if (_categoryEditedId.HasValue)
             {
-                existingCategory.SyncStatus = SyncStatus.PendingUpdate;
+                var existingCategory = await context.DocumentCategories.FindAsync(_categoryEditedId.Value);
+
+                if (existingCategory is null
+                    || existingCategory.IsDeleted
+                    || existingCategory.ConcurrencyStamp != _inputModel.ConcurrencyStamp
+                    || existingCategory.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(existingCategory);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
+                existingCategory.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                existingCategory.Name = trimmedName;
+                existingCategory.Description = trimmedDescription;
+                existingCategory.UpdatedAt = now;
+                existingCategory.SerializedErrors = null;
+
+                // Keep PendingInsert if it hasn't been created on the server yet; otherwise mark PendingUpdate
+                if (existingCategory.SyncStatus != SyncStatus.PendingInsert)
+                {
+                    existingCategory.SyncStatus = SyncStatus.PendingUpdate;
+                }
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
             }
-
-            try
+            else
             {
+                var newCategory = new DocumentCategory
+                {
+                    Id = Guid.NewGuid(),
+                    Name = trimmedName,
+                    Description = trimmedDescription,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    IsDeleted = false,
+                    LocalConcurrencyStamp = Guid.NewGuid().ToString(),
+                    SyncStatus = SyncStatus.PendingInsert
+                };
+                context.DocumentCategories.Add(newCategory);
                 await context.SaveChangesAsync();
             }
-            catch (DbUpdateConcurrencyException)
-            {
-                ShowConcurrencyError();
-                return;
-            }
-        }
-        else
-        {
-            var newCategory = new DocumentCategory
-            {
-                Id = Guid.NewGuid(),
-                Name = trimmedName,
-                Description = trimmedDescription,
-                CreatedAt = now,
-                UpdatedAt = now,
-                IsDeleted = false,
-                LocalConcurrencyStamp = Guid.NewGuid().ToString(),
-                SyncStatus = SyncStatus.PendingInsert
-            };
-            context.DocumentCategories.Add(newCategory);
-            await context.SaveChangesAsync();
-        }
 
-        CloseUpsertModal();
-        _filter.Reset();
-        await ApplyFilter();
+            CloseUpsertModal();
+            _filter.Reset();
+            await ApplyFilter();
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
     }
 
     private async Task ResetPage()
@@ -604,5 +650,8 @@
         _categoryEditedId = null;
         _editContext = null;
         _messageStore = null;
+        _originalModel = null;
+        _isSubmitting = false;
     }
+
 }

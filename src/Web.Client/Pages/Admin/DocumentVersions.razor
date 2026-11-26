@@ -183,10 +183,20 @@
                 <div class="modal-footer bg-light border-0">
                     <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUploadModal">Cancel</button>
                     @* Disable the submission path if an active background sync collision hits *@
-                    <button type="button" class="btn btn-primary fw-semibold px-4" @onclick="Save"
-                            disabled="@(_selectedBrowserFile is null || !string.IsNullOrWhiteSpace(_fileValidationError) || !string.IsNullOrWhiteSpace(_editErrorMessage))">
-                        <span class="bi @(_versionToEdit is null ? "bi-cloud-arrow-up-fill" : "bi-check-circle-fill") me-1"></span>
-                        @(_versionToEdit is null ? "Save" : "Apply & Re-queue")
+                    <button type="button"
+                            class="btn btn-primary fw-semibold px-4"
+                            @onclick="Save"
+                            disabled="@IsSaveDisabled">
+                        @if (_isSubmitting)
+                        {
+                            <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>
+                            <span>@(_versionToEdit is null ? "Saving..." : "Applying...")</span>
+                        }
+                        else
+                        {
+                            <span class="bi @(_versionToEdit is null ? "bi-cloud-arrow-up-fill" : "bi-check-circle-fill") me-1"></span>
+                            <span>@(_versionToEdit is null ? "Save" : "Apply & Re-queue")</span>
+                        }
                     </button>
                 </div>
             </div>
@@ -253,6 +263,7 @@
     private string? _fileValidationError;
 
     private bool _showUploadModal;
+    private bool _isSubmitting;
 
     private DocumentVersion? _versionToEdit;
     private string? _editErrorMessage;
@@ -260,6 +271,12 @@
     private bool _showDeleteModal;
     private DocumentVersion? _versionToDelete;
     private string? _deleteErrorMessage;
+
+    private bool IsSaveDisabled =>
+        _isSubmitting 
+        || _selectedBrowserFile is null 
+        || !string.IsNullOrWhiteSpace(_fileValidationError) 
+        || !string.IsNullOrWhiteSpace(_editErrorMessage);
 
     public void Dispose()
     {
@@ -391,88 +408,99 @@
 
     private async Task Save()
     {
-        if (_selectedBrowserFile is null || !string.IsNullOrWhiteSpace(_fileValidationError)) return;
-
-        var now = TimeProvider.GetUtcNow().DateTime;
-        using var context = await DbContextFactory.CreateDbContextAsync();
-
-        var document = await context.Documents.FindAsync(DocumentId);
-        if (document is null)
+        if (IsSaveDisabled)
         {
-            Logger.LogError("Document doesn't exist");
             return;
         }
 
-        if (_versionToEdit is null)
+        _isSubmitting = true;
+        try
         {
-            var (newVersion, error) = await _selectedBrowserFile.ComputeAndCreateVersion(
-                context.DocumentVersions,
-                DocumentId);
+            var now = TimeProvider.GetUtcNow().DateTime;
+            using var context = await DbContextFactory.CreateDbContextAsync();
 
-            if (!string.IsNullOrWhiteSpace(error) || newVersion is null)
+            var document = await context.Documents.FindAsync(DocumentId);
+            if (document is null)
             {
-                _fileValidationError = error;
+                Logger.LogError("Document doesn't exist");
                 return;
             }
 
-            newVersion.CreatedAt = now;
-            newVersion.UpdatedAt = now;
-            context.DocumentVersions.Add(newVersion);
-            await context.SaveChangesAsync();
+            if (_versionToEdit is null)
+            {
+                var (newVersion, error) = await _selectedBrowserFile!.ComputeAndCreateVersion(
+                    context.DocumentVersions,
+                    DocumentId);
+
+                if (!string.IsNullOrWhiteSpace(error) || newVersion is null)
+                {
+                    _fileValidationError = error;
+                    return;
+                }
+
+                newVersion.CreatedAt = now;
+                newVersion.UpdatedAt = now;
+                context.DocumentVersions.Add(newVersion);
+                await context.SaveChangesAsync();
+            }
+            else
+            {
+                var version = await context.DocumentVersions
+                    .Include(v => v.StoredFile)
+                    .FirstOrDefaultAsync(v => v.Id == _versionToEdit.Id);
+                if (version is null
+                    || version.ConcurrencyStamp != _versionToEdit.ConcurrencyStamp
+                    || version.LocalConcurrencyStamp != _versionToEdit.LocalConcurrencyStamp)
+                {
+                    _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+                    StateHasChanged();
+                    return;
+                }
+
+                var oldStoredFile = version.StoredFile;
+
+                var error = await _selectedBrowserFile!.ComputeAndUpdateVersion(
+                    context.DocumentVersions,
+                    version);
+
+                if (!string.IsNullOrWhiteSpace(error))
+                {
+                    _fileValidationError = error;
+                    return;
+                }
+
+                if (oldStoredFile is not null)
+                {
+                    context.StoredFiles.Remove(oldStoredFile);
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(version);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _versionToEdit.ConcurrencyStamp;
+                // new stamp is already set in ComputeAndUpdateVersion
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _versionToEdit.LocalConcurrencyStamp;
+
+                version.UpdatedAt = now;
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+                    StateHasChanged();
+                    return;
+                }
+            }
+
+            CloseUploadModal();
+            await LoadVersions();
         }
-        else
+        finally
         {
-            var version = await context.DocumentVersions
-                .Include(v => v.StoredFile)
-                .FirstOrDefaultAsync(v => v.Id == _versionToEdit.Id);
-            if (version is null
-                || version.ConcurrencyStamp != _versionToEdit.ConcurrencyStamp
-                || version.LocalConcurrencyStamp != _versionToEdit.LocalConcurrencyStamp)
-            {
-                _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
-                StateHasChanged();
-                return;
-            }
-
-            var oldStoredFile = version.StoredFile;
-
-            var error = await _selectedBrowserFile.ComputeAndUpdateVersion(
-                context.DocumentVersions,
-                version);
-
-            if (!string.IsNullOrWhiteSpace(error))
-            {
-                _fileValidationError = error;
-                return;
-            }
-
-            if (oldStoredFile is not null)
-            {
-                context.StoredFiles.Remove(oldStoredFile);
-            }
-
-            // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
-            var entry = context.Entry(version);
-            entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _versionToEdit.ConcurrencyStamp;
-            // new stamp is already set in ComputeAndUpdateVersion
-            entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _versionToEdit.LocalConcurrencyStamp;
-            
-            version.UpdatedAt = now;
-           
-            try
-            {
-                 await context.SaveChangesAsync();
-            }
-            catch (DbUpdateConcurrencyException)
-            {
-                _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
-                StateHasChanged();
-                return;
-            }
+            _isSubmitting = false;
         }
-      
-        CloseUploadModal();
-        await LoadVersions();
     }
 
     private void CloseUploadModal()
@@ -481,6 +509,7 @@
         _versionToEdit = null;
         _fileValidationError = null;
         _selectedBrowserFile = null;
+        _isSubmitting = false;
     }
 
     private async Task LoadVersions()

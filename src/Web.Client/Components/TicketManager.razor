@@ -257,7 +257,10 @@
                         @* Title Input Area *@
                         <div class="mb-3">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Title</label>
-                            <InputText class="form-control" placeholder="Summary subject headline..." @bind-Value="_inputModel.Title" />
+                            <InputText @bind-Value="_inputModel.Title"
+                                       @oninput="e => _inputModel.Title = e.Value?.ToString() ?? string.Empty"
+                                       class="form-control"
+                                       placeholder="Summary subject headline..." />
                             <ValidationMessage For="() => _inputModel.Title" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
 
@@ -291,7 +294,11 @@
 
                         <div class="mb-0">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Description</label>
-                            <InputTextArea class="form-control" rows="5" placeholder="Provide log metrics or requirements explicitly..." @bind-Value="_inputModel.Description" />
+                            <InputTextArea @bind-Value="_inputModel.Description"
+                                           @oninput="e => _inputModel.Description = e.Value?.ToString() ?? string.Empty"
+                                           class="form-control" 
+                                           rows="5"
+                                           placeholder="Provide log metrics or requirements explicitly..." />
                             <ValidationMessage For="() => _inputModel.Description" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
                     </div>
@@ -300,8 +307,15 @@
                         <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUpsertModal">
                             Cancel
                         </button>
-                        <button type="submit" class="btn btn-primary fw-semibold px-4 d-flex align-items-center gap-2">
-                            <span class="bi bi-check-circle-fill"></span> Save
+                        <button type="submit" class="btn btn-primary fw-semibold px-4 d-flex align-items-center gap-2" disabled="@(!HasChanges || _isSubmitting)">
+                            @if (_isSubmitting)
+                            {
+                                <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> @:Saving...
+                            }
+                            else
+                            {
+                                <span class="bi bi-check-circle-fill"></span> @:Save
+                            }
                         </button>
                     </div>
                 </EditForm>
@@ -370,9 +384,11 @@
     private List<Ticket> _tickets = [];
 
     private TicketModel _inputModel = new();
+    private TicketModel? _originalModel;
 
     private bool _showUpsertModal;
     private Guid? _ticketEditedId;
+    private bool _isSubmitting;
 
     private bool _showDeleteModal;
     private Ticket? _ticketToDelete;
@@ -388,6 +404,13 @@
     // Infrastructure components managing form states and sync message overrides
     private EditContext? _editContext;
     private ValidationMessageStore? _messageStore;
+
+    private bool HasChanges =>
+        _originalModel is not null
+        && (!string.Equals(_inputModel.Title.Trim(), _originalModel.Title.Trim(), StringComparison.Ordinal)
+            || !string.Equals(_inputModel.Description.Trim(), _originalModel.Description.Trim(), StringComparison.Ordinal)
+            || _inputModel.Priority != _originalModel.Priority
+            || _inputModel.Status != _originalModel.Status);
 
     public void Dispose()
     {
@@ -528,6 +551,7 @@
     {
         _ticketEditedId = null;
         _inputModel = new TicketModel();
+        _originalModel = new TicketModel();
 
         _editContext = new EditContext(_inputModel);
         _messageStore = new ValidationMessageStore(_editContext);
@@ -541,6 +565,7 @@
         if (!_isAdmin && ticket.Status != TicketStatus.Open) return;
 
         _ticketEditedId = ticket.Id;
+
         _inputModel = new TicketModel
         {
             Title = ticket.Title,
@@ -551,11 +576,19 @@
             LocalConcurrencyStamp = ticket.LocalConcurrencyStamp
         };
 
+        _originalModel = new TicketModel
+        {
+            Title = ticket.Title,
+            Description = ticket.Description,
+            Priority = ticket.Priority,
+            Status = ticket.Status
+        };
+
         _editContext = new EditContext(_inputModel);
         _messageStore = new ValidationMessageStore(_editContext);
         _editContext.OnFieldChanged += HandleFieldChanged;
 
-        // Unpack outstanding server validation synchronization failures into our UI inputs
+        // Unpack outstanding server validation synchronization failures into UI inputs
         if (!string.IsNullOrWhiteSpace(ticket.SerializedErrors))
         {
             var serverErrors = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(ticket.SerializedErrors);
@@ -586,88 +619,102 @@
 
     private async Task Submit()
     {
-        if (_editContext is null || !_editContext.Validate()) return;
-
-        var now = TimeProvider.GetUtcNow().DateTime;
-
-        using var context = await DbContextFactory.CreateDbContextAsync();
-
-        if (_ticketEditedId.HasValue)
+        if (_isSubmitting
+            || !HasChanges
+            || _editContext is null
+            || !_editContext.Validate())
         {
-            var existing = await context.Tickets.FindAsync(_ticketEditedId.Value);
+            return;
+        }
 
-            if (existing is null
-                || existing.IsDeleted
-                || existing.ConcurrencyStamp != _inputModel.ConcurrencyStamp
-                || existing.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+        _isSubmitting = true;
+        try
+        {
+            var now = TimeProvider.GetUtcNow().DateTime;
+
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            if (_ticketEditedId.HasValue)
             {
-                ShowConcurrencyError();
-                return;
+                var existing = await context.Tickets.FindAsync(_ticketEditedId.Value);
+
+                if (existing is null
+                    || existing.IsDeleted
+                    || existing.ConcurrencyStamp != _inputModel.ConcurrencyStamp
+                    || existing.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+
+                if (!_isAdmin && existing.Status != TicketStatus.Open)
+                {
+                    CloseUpsertModal();
+                    return;
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(existing);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
+                existing.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                existing.Description = _inputModel.Description.Trim();
+                existing.Title = _inputModel.Title.Trim();
+                existing.UpdatedAt = now;
+                existing.SerializedErrors = null;
+
+                // Keep PendingInsert if it hasn't been created on the server yet
+                if (existing.SyncStatus != SyncStatus.PendingInsert)
+                {
+                    existing.SyncStatus = SyncStatus.PendingUpdate;
+                }
+
+                if (_isAdmin)
+                {
+                    existing.Priority = _inputModel.Priority;
+                    existing.Status = _inputModel.Status;
+                }
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
             }
-
-            if (!_isAdmin && existing.Status != TicketStatus.Open)
+            else
             {
-                CloseUpsertModal();
-                return;
-            }
+                var newTicket = new Ticket
+                {
+                    Id = Guid.NewGuid(),
+                    Description = _inputModel.Description.Trim(),
+                    CreatedByUserId = _userId,
+                    Priority = _isAdmin ? _inputModel.Priority : TicketPriority.Low,
+                    Title = _inputModel.Title.Trim(),
+                    Status = TicketStatus.Open,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    IsDeleted = false,
+                    LocalConcurrencyStamp = Guid.NewGuid().ToString(),
+                    SyncStatus = SyncStatus.PendingInsert
+                };
 
-            // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
-            var entry = context.Entry(existing);
-            entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
-            entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
-            existing.LocalConcurrencyStamp = Guid.NewGuid().ToString();
-
-            existing.Description = _inputModel.Description.Trim();
-            existing.Title = _inputModel.Title.Trim();
-            existing.UpdatedAt = now;
-            existing.SerializedErrors = null;
-
-            // Keep PendingInsert if it hasn't been created on the server yet
-            if (existing.SyncStatus != SyncStatus.PendingInsert)
-            {
-                existing.SyncStatus = SyncStatus.PendingUpdate;
-            }
-
-            if (_isAdmin)
-            {
-                existing.Priority = _inputModel.Priority;
-                existing.Status = _inputModel.Status;
-            }
-
-            try
-            {
+                context.Tickets.Add(newTicket);
                 await context.SaveChangesAsync();
             }
-            catch (DbUpdateConcurrencyException)
-            {
-                ShowConcurrencyError();
-                return;
-            }
+
+            CloseUpsertModal();
+            _filter.Reset();
+            await ApplyFilter();
         }
-        else
+        finally
         {
-            var newTicket = new Ticket
-            {
-                Id = Guid.NewGuid(),
-                Description = _inputModel.Description.Trim(),
-                CreatedByUserId = _userId,
-                Priority = _isAdmin ? _inputModel.Priority : TicketPriority.Low,
-                Title = _inputModel.Title.Trim(),
-                Status = TicketStatus.Open,
-                CreatedAt = now,
-                UpdatedAt = now,
-                IsDeleted = false,
-                LocalConcurrencyStamp = Guid.NewGuid().ToString(),
-                SyncStatus = SyncStatus.PendingInsert
-            };
-
-            context.Tickets.Add(newTicket);
-            await context.SaveChangesAsync();
+            _isSubmitting = false;
         }
-
-        CloseUpsertModal();
-        _filter.Reset();
-        await ApplyFilter();
     }
 
     private async Task ResetPage()
@@ -748,5 +795,7 @@
         _ticketEditedId = null;
         _editContext = null;
         _messageStore = null;
+        _originalModel = null;
+        _isSubmitting = false;
     }
 }
