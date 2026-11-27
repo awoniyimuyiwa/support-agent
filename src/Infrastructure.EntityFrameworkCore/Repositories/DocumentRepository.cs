@@ -27,7 +27,6 @@ class DocumentRepository(
         IQueryable<Document> query = _context.Set<Document>();
 
         return await query
-            .IgnoreQueryFilters()
             .Where(x => names.Contains(x.Name))
             .ToDto()
             .ToDictionaryAsync(x => x.Name, cancellationToken);

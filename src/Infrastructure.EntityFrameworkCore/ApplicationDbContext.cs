@@ -136,6 +136,7 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
             .IsRequired();
 
             document.HasIndex(d => d.Name)
+            .HasFilter("\"IsDeleted\" = false")
             .IsUnique();
 
             // Crucial for Multi-Agent routing: Speeds up filtering documents by category 
@@ -155,6 +156,7 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
            .IsRequired();
 
             documentCategory.HasIndex(dc => dc.Name)
+            .HasFilter("\"IsDeleted\" = false")
             .IsUnique();
         });
 

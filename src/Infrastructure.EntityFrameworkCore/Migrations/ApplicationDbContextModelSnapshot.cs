@@ -18,7 +18,7 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.13")
+                .HasAnnotation("ProductVersion", "10.0.14")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "citext");
@@ -424,7 +424,8 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
                         .IsUnique();
 
                     b.HasIndex("Name")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"IsDeleted\" = false");
 
                     b.HasIndex("CreatedAt", "Id")
                         .HasDatabaseName("IX_Documents_CursorPagination");
@@ -477,7 +478,8 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
                         .IsUnique();
 
                     b.HasIndex("Name")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"IsDeleted\" = false");
 
                     b.HasIndex("CreatedAt", "Id")
                         .HasDatabaseName("IX_DocumentCategories_CursorPagination");
