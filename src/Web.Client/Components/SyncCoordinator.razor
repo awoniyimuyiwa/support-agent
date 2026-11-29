@@ -3,6 +3,7 @@
 
 @using System.Collections.Immutable
 @using System.Net
+@using System.Text.Json
 @using Microsoft.AspNetCore.Components.Authorization
 @using Microsoft.EntityFrameworkCore
 @using SqliteWasmHelper
@@ -157,6 +158,8 @@
     private bool _showTicketModal = false;
     private IReadOnlyCollection<(Ticket Client, Ticket Server)> _ticketConflicts = [];
 
+    private bool _isResolvingConflict;
+
     public void Dispose()
     {
         _isDisposed = true;
@@ -216,16 +219,28 @@
     private async Task ApplyTicketResolutions(
         IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showTicketModal = false;
+        if (_isResolvingConflict) return;
 
-        var serverRecords = _ticketConflicts
-        .Select(x => x.Server)
-        .ToImmutableList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showTicketModal = false;
 
-        await SyncService.ApplyResolutions<Ticket>(
-            decisions,
-            serverRecords,
-            ctx => ctx.Tickets);
+            var serverRecords = _ticketConflicts
+                .Select(x => x.Server)
+                .ToImmutableList();
+
+            await SyncService.ApplyResolutions<Ticket>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Tickets);
+
+            _ticketConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
         await Sync();
     }
@@ -233,16 +248,28 @@
     private async Task ApplyDocumentResolutions(
         IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showDocumentModal = false;
+        if (_isResolvingConflict) return;
 
-        var serverRecords = _documentConflicts
-        .Select(x => x.Server)
-        .ToList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentModal = false;
 
-        await SyncService.ApplyResolutions<Document>(
-            decisions,
-            serverRecords,
-            ctx => ctx.Documents);
+            var serverRecords = _documentConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<Document>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Documents);
+
+            _documentConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
         await Sync();
     }
@@ -250,16 +277,28 @@
     private async Task ApplyDocumentCategoryResolutions(
         IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showDocumentCategoryModal = false;
+        if (_isResolvingConflict) return;
 
-        var serverRecords = _documentCategoryConflicts
-        .Select(x => x.Server)
-        .ToList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentCategoryModal = false;
 
-        await SyncService.ApplyResolutions<DocumentCategory>(
-            decisions,
-            serverRecords,
-            ctx => ctx.DocumentCategories);
+            var serverRecords = _documentCategoryConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentCategory>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentCategories);
+
+            _documentCategoryConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
         await Sync();
     }
@@ -267,16 +306,28 @@
     private async Task ApplyDocumentVersionResolutions(
         IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showDocumentVersionModal = false;
+        if (_isResolvingConflict) return;
 
-        var serverRecords = _documentVersionConflicts
-        .Select(x => x.Server)
-        .ToList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentVersionModal = false;
 
-        await SyncService.ApplyResolutions<DocumentVersion>(
-            decisions,
-            serverRecords,
-            ctx => ctx.DocumentVersions);
+            var serverRecords = _documentVersionConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentVersion>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentVersions);
+
+            _documentVersionConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
         await Sync();
     }
@@ -292,6 +343,9 @@
     private async Task HandleManualRefresh()
     {
         if (_isRefreshing
+            || _isSyncing
+            || _isResolvingConflict
+            || !_isOnline
             || _isDisposed) { return; }
 
         var authState = await AuthStateProvider.GetAuthenticationStateAsync();
@@ -300,23 +354,26 @@
             return;
         }
 
+        var token = _cts?.Token ?? default;
+        var refreshSucceeded = false;
+
         try
         {
             _isRefreshing = true;
             StateHasChanged();
 
-            await SyncService.FetchTicketDeltas();
+            await SyncService.FetchTicketDeltas(token);
             if (authState.User.IsAdmin)
             {
-                await SyncService.FetchDocumentCategoryDeltas();
-                await SyncService.FetchDocumentDeltas();
-                await SyncService.FetchDocumentVersionDeltas();
+                await SyncService.FetchDocumentCategoryDeltas(token);
+                await SyncService.FetchDocumentDeltas(token);
+                await SyncService.FetchDocumentVersionDeltas(token);
             }
 
             _showRaceConditionAlert = false;
+            refreshSucceeded = true;
 
-            // Re-render
-            StateHasChanged();
+            await SyncState.NotifyCompleted();
         }
         catch (Exception ex)
         {
@@ -326,6 +383,11 @@
         {
             _isRefreshing = false;
             StateHasChanged();
+        }
+
+        if (refreshSucceeded)
+        {
+            await Sync();
         }
     }
 
@@ -382,12 +444,18 @@
         }
     }
 
-
     private async Task Sync()
     {
         if (_isSyncing
+            || _isRefreshing
+            || _isResolvingConflict
+            || _showRaceConditionAlert
             || !_isOnline
-            || _isDisposed) return;
+            || _isDisposed
+            || _showTicketModal
+            || _showDocumentModal
+            || _showDocumentCategoryModal
+            || _showDocumentVersionModal) return;
 
         var authState = await AuthStateProvider.GetAuthenticationStateAsync();
         if (!authState.User.IsAuthenticated)
@@ -400,36 +468,44 @@
             _isSyncing = true;
             StateHasChanged();
 
+            var token = _cts?.Token ?? default;
+
             using var context = await DbContextFactory.CreateDbContextAsync();
-            var interruptedBatch = await context.SyncBatches        
-                .OrderBy(x => x.CreatedAt)       
-                .FirstOrDefaultAsync(_cts?.Token ?? default);
+            var interruptedBatch = await context.SyncBatches
+                .AsNoTracking()
+                .OrderBy(x => x.CreatedAt)
+                .FirstOrDefaultAsync(token);
             if (interruptedBatch is not null)
             {
                 Logger.LogWarning("Resuming stranded synchronization batch: {BatchId}", interruptedBatch.Id);
-                await SyncService.ResumeBatch(interruptedBatch.Id, _cts?.Token ?? default);
+                await ResumeBatch(interruptedBatch, token);
+                await SyncState.NotifyCompleted();
                 return;
             }
-            
+
             bool hasMoreData = true;
             // Keep execution sweeping through database pages until no records remain pending
             while (hasMoreData && _isOnline && !_isDisposed)
             {
-                var processedUserSync = await RunSync(_cts?.Token ?? default);
+                var processedUserSync = await RunSync(token);
+
+                if (_showTicketModal)
+                {
+                    await SyncState.NotifyCompleted();
+                    break;
+                }
 
                 var processedAdminSync = false;
                 if (authState.User.IsAdmin)
                 {
-                    processedAdminSync = await RunAllSync(_cts?.Token ?? default);
+                    processedAdminSync = await RunAllSync(token);
                 }
 
                 // Determine if any operations processed data (implying there might be more batches)
                 hasMoreData = processedUserSync || processedAdminSync;
 
-                // Stop looping immediately if a conflict modal opened to wait for user choice
-                if (_showTicketModal 
-                    || _showDocumentModal 
-                    || _showDocumentCategoryModal 
+                if (_showDocumentModal
+                    || _showDocumentCategoryModal
                     || _showDocumentVersionModal)
                 {
                     await SyncState.NotifyCompleted();
@@ -441,7 +517,7 @@
                 if (hasMoreData)
                 {
                     // Throttling step: Yield thread to keep Blazor fluid and let network rest
-                    await Task.Delay(200, _cts?.Token ?? default);
+                    await Task.Delay(200, token);
                 }
             }
         }
@@ -470,74 +546,167 @@
 
     private async Task<bool> RunSync(CancellationToken cancellationToken)
     {
-        var ticketConflicts = await SyncService.SyncTickets(
-            batchId: null,
-            cancellationToken);
-
-        if (ticketConflicts.Any())
-        {
-            _ticketConflicts = ticketConflicts;
-            _showTicketModal = true;
-            return true; // Records were active
-        }
-
-        // Fetch changes
-        await SyncService.FetchTicketDeltas(cancellationToken);
-
-        // Return true if any local updates were pushed out (checks batch count bounds)
-        return ticketConflicts.Count >= Api.Contracts.Constants.MaxLengthOfList;
+        return await SyncTickets(batchId: null, cancellationToken);
     }
 
     private async Task<bool> RunAllSync(CancellationToken cancellationToken)
     {
-        var entitiesProcessed = false;
+        var hasMoreData = false;
 
-        var documentCategoryConflicts = await SyncService.SyncDocumentCategories(
-            batchId: null,
-            cancellationToken);
-        if (documentCategoryConflicts.Any())
-        {
-            _documentCategoryConflicts = documentCategoryConflicts;
-            _showDocumentCategoryModal = true;
-            entitiesProcessed = true;
-        }
-        await SyncService.FetchDocumentCategoryDeltas(cancellationToken);
+        hasMoreData |= await SyncDocumentCategories(batchId: null, cancellationToken);
+        if (_showDocumentCategoryModal) return true;
 
-        var documentConflicts = await SyncService.SyncDocuments(
-            batchId: null,
-            cancellationToken);
-        if (documentConflicts.Any())
-        {
-            _documentConflicts = documentConflicts;
-            _showDocumentModal = true;
-            entitiesProcessed = true;
-        }
-        await SyncService.FetchDocumentDeltas(cancellationToken);
+        hasMoreData |= await SyncDocuments(batchId: null, cancellationToken);
+        if (_showDocumentModal) return true;
 
-        var versionsUploaded = await SyncService.UploadDocumentVersionFiles(
-            batchId: null,
-            cancellationToken);
-        // If either it was already true, or versions were uploaded, it becomes/stays true
-        entitiesProcessed |= versionsUploaded;
+        hasMoreData |= await SyncService.UploadDocumentVersionFiles(batchId: null, cancellationToken);
+        hasMoreData |= await SyncService.CreateDocumentVersions(batchId: null, cancellationToken);
 
-        var versionsCreated = await SyncService.CreateDocumentVersions(
-            batchId: null,
-            cancellationToken);
-        entitiesProcessed |= versionsCreated;
+        hasMoreData |= await SyncDocumentVersions(batchId: null, cancellationToken);
+        if (_showDocumentVersionModal) return true;
 
-        var versionConflicts = await SyncService.SyncDocumentVersions(
-            batchId: null,
-            cancellationToken);
-        if (versionConflicts.Any())
-        {
-            _documentVersionConflicts = versionConflicts;
-            _showDocumentVersionModal = true;
-            entitiesProcessed = true;
-        }
-        await SyncService.FetchDocumentVersionDeltas(cancellationToken);
-
-        return entitiesProcessed;
+        return hasMoreData;
     }
+
+    private async Task ResumeBatch(SyncBatch batch, CancellationToken cancellationToken)
+    {
+        List<Guid> entityIds;
+        bool hasEntities = false;
+
+        using var dbContext = await DbContextFactory.CreateDbContextAsync();
+
+        try
+        {
+            entityIds = JsonSerializer.Deserialize<List<Guid>>(batch.SerializedEntityIds) ?? [];
+        }
+        catch (JsonException)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        if (entityIds.Count == 0)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        // Check if matching records still reside locally before routing
+        if (batch.EntityTypeName == nameof(Document))
+            hasEntities = await dbContext.Documents.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(DocumentCategory))
+            hasEntities = await dbContext.DocumentCategories.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(DocumentVersion))
+            hasEntities = await dbContext.DocumentVersions.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(Ticket))
+            hasEntities = await dbContext.Tickets.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+
+        if (!hasEntities)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        if (batch.Type == SyncType.UploadFiles)
+        {
+            if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncService.UploadDocumentVersionFiles(batch.Id, cancellationToken);
+            }
+        }
+        else if (batch.Type == SyncType.Create)
+        {
+            if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncService.CreateDocumentVersions(batch.Id, cancellationToken);
+            }
+        }
+        else if (batch.Type == SyncType.Sync)
+        {
+            if (batch.EntityTypeName == nameof(Document))
+            {
+                await SyncDocuments(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(DocumentCategory))
+            {
+                await SyncDocumentCategories(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncDocumentVersions(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(Ticket))
+            {
+                await SyncTickets(batch.Id, cancellationToken);
+            }
+        }
+        else
+        {
+            Logger.LogInformation("Unknown batch type: {entityTypeName}", batch.EntityTypeName);
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private async Task<bool> SyncTickets(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncTickets(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _ticketConflicts = conflicts;
+            _showTicketModal = true;
+            return true;
+        }
+
+        await SyncService.FetchTicketDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocumentCategories(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocumentCategories(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentCategoryConflicts = conflicts;
+            _showDocumentCategoryModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentCategoryDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocuments(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocuments(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentConflicts = conflicts;
+            _showDocumentModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocumentVersions(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocumentVersions(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentVersionConflicts = conflicts;
+            _showDocumentVersionModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentVersionDeltas(cancellationToken);
+        return hasMore;
+    }
+
 
     private async Task UnregisterNetworkListenersAsync(IJSObjectReference module)
     {

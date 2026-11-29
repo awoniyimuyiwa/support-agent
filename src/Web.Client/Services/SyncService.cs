@@ -229,116 +229,7 @@ public class SyncService(
             cancellationToken);
     }
 
-    public async Task ResumeBatch(
-        Guid id,
-        CancellationToken cancellationToken = default)
-    {
-        List<Guid> entityIds;
-        SyncBatch? batch = null;
-        bool hasEntities = false;
-
-        // Open short-lived read context to safely inspect tracking constraints
-        using var dbContext = await dbFactory.CreateDbContextAsync();
-        batch = await dbContext.SyncBatches.FindAsync([id], cancellationToken);
-        if (batch is null) { return; }
-
-        try
-        {
-            entityIds = JsonSerializer.Deserialize<List<Guid>>(batch.SerializedEntityIds) ?? [];
-        }
-        catch (JsonException)
-        {
-            dbContext.SyncBatches.Remove(batch);
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return;
-        }
-
-        if (entityIds.Count == 0)
-        {
-            dbContext.SyncBatches.Remove(batch);
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return;
-        }
-
-        // Check if matching records still reside locally before routing
-        if (batch.EntityTypeName == typeof(Document).Name)
-            hasEntities = await dbContext.Documents.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
-        else if (batch.EntityTypeName == typeof(DocumentCategory).Name)
-            hasEntities = await dbContext.DocumentCategories.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
-        else if (batch.EntityTypeName == typeof(DocumentVersion).Name)
-            hasEntities = await dbContext.DocumentVersions.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
-        else if (batch.EntityTypeName == typeof(Ticket).Name)
-            hasEntities = await dbContext.Tickets.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
-
-        if (!hasEntities)
-        {
-            dbContext.SyncBatches.Remove(batch);
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return;
-        }
-
-        if (batch.Type == SyncType.UploadFiles)
-        {
-            if (batch.EntityTypeName == typeof(DocumentVersion).Name)
-            {
-                await UploadDocumentVersionFiles(
-                    batch.Id,
-                    cancellationToken);
-            }
-        }
-        else if (batch.Type == SyncType.Create)
-        {
-            if (batch.EntityTypeName == typeof(DocumentVersion).Name)
-            {
-                await CreateDocumentVersions(
-                    batch.Id,
-                    cancellationToken);
-            }
-        }
-        else if (batch.Type == SyncType.Sync)
-        {
-            using var syncContext = await dbFactory.CreateDbContextAsync();
-
-            if (batch.EntityTypeName == typeof(Document).Name)
-            {
-                await SyncDocuments(
-                    batch.Id,
-                    cancellationToken);
-            }
-            else if (batch.EntityTypeName == typeof(DocumentCategory).Name)
-            {
-                await SyncDocumentCategories(
-                    batch.Id,
-                    cancellationToken);
-            }
-            else if (batch.EntityTypeName == typeof(DocumentVersion).Name)
-            {
-                await SyncDocumentVersions(
-                    batch.Id, 
-                    cancellationToken);
-            }
-            else if (batch.EntityTypeName == typeof(Ticket).Name)
-            {
-                await SyncTickets(
-                    batch.Id,
-                    cancellationToken);
-            }
-        }
-        else
-        {
-            using var fallbackContext = await dbFactory.CreateDbContextAsync();
-            if (logger.IsEnabled(LogLevel.Information))
-            {
-                logger.LogInformation("Unknown batch type: {entityTypeName}", batch.EntityTypeName);
-            }
-            fallbackContext.SyncBatches.Remove(new SyncBatch { Id = batch.Id });
-            await fallbackContext.SaveChangesAsync(cancellationToken);
-        }
-    }
-
-    public Task<IReadOnlyCollection<(
-        Document Client,
-        Document Server)>> SyncDocuments(
+    public Task<(IReadOnlyCollection<(Document Client, Document Server)> Conflicts, bool HasMore)> SyncDocuments(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
         => Sync(
@@ -373,9 +264,7 @@ public class SyncService(
             dbSetSelector: ctx => ctx.Documents,
             cancellationToken);
 
-    public Task<IReadOnlyCollection<(
-        DocumentCategory Client,
-        DocumentCategory Server)>> SyncDocumentCategories(
+    public Task<(IReadOnlyCollection<(DocumentCategory Client, DocumentCategory Server)> Conflicts, bool HasMore)> SyncDocumentCategories(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
         => Sync(
@@ -410,9 +299,7 @@ public class SyncService(
             dbSetSelector: ctx => ctx.DocumentCategories,
             cancellationToken);
 
-    public async Task<IReadOnlyCollection<(
-        DocumentVersion Client,
-        DocumentVersion Server)>> SyncDocumentVersions(
+    public async Task<(IReadOnlyCollection<(DocumentVersion Client, DocumentVersion Server)> Conflicts, bool HasMore)> SyncDocumentVersions(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
     { 
@@ -445,7 +332,7 @@ public class SyncService(
             cancellationToken);
     }
 
-    public async Task<IReadOnlyCollection<(Ticket Client, Ticket Server)>> SyncTickets(
+    public async Task<(IReadOnlyCollection<(Ticket Client, Ticket Server)> Conflicts, bool HasMore)> SyncTickets(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
     {
@@ -454,7 +341,7 @@ public class SyncService(
         var isAdmin = user.IsAdmin;
         var userId = user.Id;
 
-        var conflicts = await Sync(
+        var (conflicts, hasMore) = await Sync(
             batchId,
 
             mapToRequest: items => isAdmin ? (object)new FullTicketSyncRequest([.. items
@@ -561,10 +448,10 @@ public class SyncService(
                 .Where(t => !idsToRemove.Contains(t.Server.Id) && !idsToUpdate.Contains(t.Server.Id))
                 .ToList();
 
-            return filteredConflicts.AsReadOnly();
+            return (filteredConflicts.AsReadOnly(), hasMore);
         }
 
-        return conflicts;
+        return (conflicts, hasMore);
     }
 
     public Task<bool> UploadDocumentVersionFiles(
@@ -850,7 +737,7 @@ public class SyncService(
         }
     }
 
-    private async Task<IReadOnlyCollection<(TEntity Client, TEntity Server)>> Sync<
+    private async Task<(IReadOnlyCollection<(TEntity Client, TEntity Server)> Conflicts, bool HasMore)> Sync<
         TEntity,
         TRequest,
         TSyncableModel>(
@@ -870,7 +757,7 @@ public class SyncService(
             SyncType.Sync,
             batchId,
             cancellationToken);
-        if (entities.Count == 0) { return []; }
+        if (entities.Count == 0) { return ([], false); }
 
         var currentStamps = entities.ToDictionary(e => e.Id, e => e.LocalConcurrencyStamp);
 
@@ -885,7 +772,7 @@ public class SyncService(
 
         var result = await response.Content
             .ReadFromJsonAsync<SyncResponse<TSyncableModel>>(cancellationToken);
-        if (result is null) { return []; }
+        if (result is null) { return ([], false); }
 
         var conflictedIds = result
             .Conflicts
@@ -934,13 +821,18 @@ public class SyncService(
             .Where(e => conflictedIds.Contains(e.Id))
             .ToDictionary(e => e.Id);
 
-        return [.. result.Conflicts
+        var conflicts = result.Conflicts
             .Select(conflict =>
             {
                 var server = mapToEntity(conflict);
                 // Safely extract the exact matching client side counterpart
                 return (Client: clientMap[server.Id], Server: server);
-            })];
+            })
+            .ToList();
+
+        var hasMore = entities.Count >= Api.Contracts.Constants.MaxLengthOfList;
+       
+        return (conflicts, hasMore);
     }
 
     private async Task<bool> UploadFiles<TEntity>(
