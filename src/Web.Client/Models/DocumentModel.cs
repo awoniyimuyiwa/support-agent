@@ -10,7 +10,8 @@ public class DocumentModel
     public string Name { get; set; } = string.Empty;
 
     [Required]
-    public string DocumentCategoryId { get; set; } = string.Empty;
+    [Display(Name = "Category")]
+    public Guid? CategoryId { get; set; }
 
     public string? ConcurrencyStamp { get; set; }
 

@@ -249,14 +249,14 @@
 
                         <div class="mb-3">
                             <label class="form-label small fw-bold text-secondary text-uppercase">Category</label>
-                            <InputSelect class="form-select" @bind-Value="_inputModel.DocumentCategoryId">
+                            <InputSelect class="form-select" @bind-Value="_inputModel.CategoryId">
                                 <option value="">Select a category...</option>
                                 @foreach (var cat in _categories)
                                 {
                                     <option value="@cat.Id.ToString()">@cat.Name</option>
                                 }
                             </InputSelect>
-                            <ValidationMessage For="() => _inputModel.DocumentCategoryId" class="text-danger small mt-1 d-block fw-semibold" />
+                            <ValidationMessage For="() => _inputModel.CategoryId" class="text-danger small mt-1 d-block fw-semibold" />
                         </div>
 
                         @* Binary Stream Selector: Only displays for Create *@
@@ -378,7 +378,7 @@
     private bool HasChanges =>
          _originalModel is not null
          && (!string.Equals(_inputModel.Name.Trim(), _originalModel.Name.Trim(), StringComparison.Ordinal)
-             || !string.Equals(_inputModel.DocumentCategoryId, _originalModel.DocumentCategoryId, StringComparison.Ordinal));
+             || _inputModel.CategoryId != _originalModel.CategoryId);
 
     private bool IsSaveDisabled =>
         _isSubmitting
@@ -580,7 +580,7 @@
         _inputModel = new DocumentModel
         {
             Name = doc.Name,
-            DocumentCategoryId = doc.DocumentCategoryId.ToString(),
+            CategoryId = doc.DocumentCategoryId,
             ConcurrencyStamp = doc.ConcurrencyStamp,
             LocalConcurrencyStamp = doc.LocalConcurrencyStamp
         };
@@ -588,7 +588,7 @@
         _originalModel = new DocumentModel
         {
             Name = doc.Name,
-            DocumentCategoryId = doc.DocumentCategoryId.ToString()
+            CategoryId = doc.DocumentCategoryId
         };
 
         _selectedBrowserFile = null;
@@ -675,7 +675,7 @@
                 existingDoc.LocalConcurrencyStamp = Guid.NewGuid().ToString();
 
                 existingDoc.Name = trimmedName;
-                existingDoc.DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId);
+                existingDoc.DocumentCategoryId = _inputModel.CategoryId!.Value;
                 existingDoc.UpdatedAt = now;
                 existingDoc.SerializedErrors = null;
 
@@ -722,7 +722,7 @@
                 {
                     Id = documentId,
                     Name = trimmedName,
-                    DocumentCategoryId = Guid.Parse(_inputModel.DocumentCategoryId),
+                    DocumentCategoryId = _inputModel.CategoryId!.Value,
                     CreatedAt = now,
                     UpdatedAt = now,
                     IsDeleted = false,

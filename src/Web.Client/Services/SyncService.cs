@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Web.Client.Data;
 using Web.Client.Extensions;
+using Web.Client.Http;
 using Web.Client.Models;
 
 namespace Web.Client.Services;
@@ -16,6 +17,7 @@ namespace Web.Client.Services;
 public class SyncService(
     AuthenticationStateProvider authStateProvider,
     ApiClient apiClient,
+    BlobStorageClient blobStorageClient,
     ILogger<SyncService> logger,
     ISqliteWasmDbContextFactory<ApplicationDbContext> dbFactory,
     TimeProvider timeProvider)
@@ -174,6 +176,16 @@ public class SyncService(
                 clientRecord.UpdatedAt = serverRecord.UpdatedAt.DateTime;
                 clientRecord.ConcurrencyStamp = serverRecord.ConcurrencyStamp;
                 clientRecord.IsDeleted = serverRecord.IsDeleted;
+
+                // Backfill StoredFile metadata if missing on an existing record
+                if (clientRecord.StoredFileId is null)
+                {
+                    clientRecord.StoredFile = new StoredFile
+                    {
+                        Id = Guid.NewGuid(),
+                        Bytes = []
+                    };
+                }
             },
 
             createFunc: (DocumentVersionSyncItem dv) => new DocumentVersion
@@ -185,7 +197,12 @@ public class SyncService(
                 UpdatedAt = dv.UpdatedAt.DateTime,
                 ConcurrencyStamp = dv.ConcurrencyStamp,
                 IsDeleted = dv.IsDeleted,
-                SyncStatus = SyncStatus.Synced
+                SyncStatus = SyncStatus.Synced,
+                StoredFile = new StoredFile
+                {
+                    Id = Guid.NewGuid(),
+                    Bytes = []
+                }
             },
 
             cancellationToken,
@@ -534,13 +551,10 @@ public class SyncService(
             response.EnsureSuccessStatusCode();
 
             var itemIds = pendingItems.Select(x => x.Id).ToList();
-            var fileIds = pendingItems.Select(x => x.StoredFileId).ToList();
 
             var itemsToUpdate = await context.Set<TEntity>()
                 .Where(x => itemIds.Contains(x.Id))
                 .ToListAsync(cancellationToken);
-
-            var syncedFileIds = new List<Guid>();
 
             foreach (var item in itemsToUpdate)
             {
@@ -553,24 +567,6 @@ public class SyncService(
                     item.LocalConcurrencyStamp = Guid.NewGuid().ToString();
 
                     item.SyncStatus = SyncStatus.Synced;
-
-                    // Only delete the local StoredFile if this item wasn't modified mid-flight
-                    if (item.StoredFileId is Guid fileId)
-                    {
-                        syncedFileIds.Add(fileId);
-                    }
-                }
-            }
-
-            if (syncedFileIds.Count > 0)
-            {
-                var filesToDelete = await context.StoredFiles
-                    .Where(x => syncedFileIds.Contains(x.Id))
-                    .ToListAsync(cancellationToken);
-
-                if (filesToDelete.Count > 0)
-                {
-                    context.StoredFiles.RemoveRange(filesToDelete);
                 }
             }
         }
@@ -890,20 +886,11 @@ public class SyncService(
                 var uploadUrl = responseItem.Url;
                 updatesMap[storedFile.Id] = responseItem.FileId;
 
-                uploadTasks.Add(((Func<Task>)(async () =>
-                {
-                    using var blobRequest = new HttpRequestMessage(HttpMethod.Put, uploadUrl);
-                    blobRequest.Content = new ByteArrayContent(storedFile.Bytes);
-                    blobRequest.Content.Headers.ContentType = new MediaTypeHeaderValue(storedFile.Type);
-                    blobRequest.Headers.Add("x-ms-blob-type", "BlockBlob");
-
-                    using var blobResponse = await apiClient.HttpClient.SendAsync(
-                        blobRequest,
-                        HttpCompletionOption.ResponseHeadersRead,
-                        cancellationToken);
-
-                    blobResponse.EnsureSuccessStatusCode();
-                }))());
+                uploadTasks.Add(blobStorageClient.Upload(
+                    new Uri(uploadUrl),
+                    storedFile.Bytes,
+                    storedFile.Type,
+                    cancellationToken));
             }
         }
 

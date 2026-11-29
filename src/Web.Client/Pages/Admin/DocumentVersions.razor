@@ -9,9 +9,13 @@
 @using Web.Client.Components
 @using Web.Client.Data
 @using Web.Client.Extensions
+@using Web.Client.Http
 @using Web.Client.Services
 
+@inject ApiClient ApiClient
+@inject BlobStorageClient BlobStorageClient
 @inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject IJSRuntime JS
 @inject ILogger<DocumentVersions> Logger
 @inject SyncStateProvider SyncState
 @inject TimeProvider TimeProvider
@@ -44,15 +48,14 @@
 
     <div class="card border-0 shadow-sm overflow-hidden mb-4">
         <div class="table-responsive">
-            <table class="table align-middle mb-0">
-                <thead class="table-dark text-uppercase small" style="font-size:0.75rem;">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light text-uppercase small text-uppercase text-nowrap">
                     <tr>
-                        <th class="ps-4">Version Commit ID</th>
-                        <th>Content Hash</th>
-                        <th>Remote Cloud Blob Identifier</th>
-                        <th>Created At</th>
-                        <th>Status</th>
-                        <th class="pe-4 text-end">Actions</th>
+                        <th class="ps-4" style="min-width: 180px;">ID</th>
+                        <th style="width: 175px;">Content Hash</th>
+                        <th style="width: 165px;">Created At</th>
+                        <th style="width: 130px;">Sync State</th>
+                        <th class="pe-4 text-end" style="width: 140px;">Actions</th>
                     </tr>
                 </thead>
 
@@ -70,13 +73,11 @@
                     {
                         @foreach (var version in _versions)
                         {
-
-                            <tr class="@(!string.IsNullOrWhiteSpace(version.SerializedErrors) ? "table-danger-light border-start border-danger border-3" : "")">
+                            <tr class="animate-fade-in @(!string.IsNullOrWhiteSpace(version.SerializedErrors) ? "table-danger-light border-start border-danger border-3" : "")">
                                 <td class="ps-4 text-secondary">#@version.Id.ToString()[..8]</td>
                                 <td class="fw-bold text-dark text-truncate" style="max-width: 200px;" title="@version.ContentHash">@version.ContentHash</td>
-                                <td class="text-primary text-truncate" style="max-width:140px;">@(version.StoredFile?.Type ?? string.Empty)</td>
-                                <td class="font-sans-serif">@version.CreatedAt.ToLocalTime().ToString("G")</td>
-                                <td class="font-sans-serif">
+                                <td class="text-secondary text-nowrap">@version.CreatedAt.ToLocalTime().ToString("G")</td>
+                                <td class="text-nowrap">
                                     @if (!string.IsNullOrWhiteSpace(version.SerializedErrors))
                                     {
                                         <span class="badge bg-danger text-white border-0 shadow-sm animate-pulse" title="Validation Errors">Sync Error</span>
@@ -90,16 +91,46 @@
                                         <span class="badge bg-light text-secondary border">@version.SyncStatus</span>
                                     }
                                 </td>
-                                <td class="pe-4 text-end font-sans-serif">
-                                    @if (!string.IsNullOrWhiteSpace(version.SerializedErrors))
-                                    {
-                                        <button class="btn btn-sm btn-outline-warning fw-semibold me-1 border-0" @onclick="() => EditRejectedVersion(version)">
-                                            <span class="bi bi-pencil-square"></span> Resolve
+                                <td class="pe-4 text-end text-nowrap">
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        @if (version.SyncStatus == SyncStatus.PendingInsert)
+                                        {
+                                            var hasErrors = !string.IsNullOrWhiteSpace(version.SerializedErrors);
+                                            <button class="btn @(hasErrors ? "btn-outline-warning" : "btn-outline-secondary") btn-sm border-0 d-inline-flex align-items-center gap-1"
+                                                    @onclick="() => EditVersion(version)"
+                                                    title="@(hasErrors ? "Resolve validation errors" : "Edit pending version")">
+                                                @if (hasErrors)
+                                                {
+                                                    <span class="bi bi-exclamation-circle-fill text-danger"></span>
+                                                    <span>Resolve</span>
+                                                }
+                                                else
+                                                {
+                                                    <span class="bi bi-pencil-square"></span>
+                                                }
+                                            </button>
+                                        }
+                                        @if (version.StoredFileId is not null)
+                                        {
+                                            <button class="btn btn-outline-primary btn-sm me-1 border-0"
+                                                    @onclick="() => ViewVersion(version)"
+                                                    disabled="@(_viewingVersionId == version.Id)"
+                                                    title="View">
+                                                @if (_viewingVersionId == version.Id)
+                                                {
+                                                    <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                                                    <span>Loading...</span>
+                                                }
+                                                else
+                                                {
+                                                    <span class="bi bi-eye"></span>
+                                                }
+                                            </button>
+                                        }
+                                        <button class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(version)" title="Delete">
+                                            <span class="bi bi-trash3-fill"></span>
                                         </button>
-                                    }
-                                    <button class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(version)" title="Delete">
-                                        <span class="bi bi-trash3-fill"></span> Delete
-                                    </button>
+                                    </div>
                                 </td>
                             </tr>
 
@@ -241,7 +272,7 @@
                     <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CancelDelete">
                         Cancel
                     </button>
-                    <button type="button" class="btn btn-danger fw-semibold px-4 d-flex align-items-center gap-2" 
+                    <button type="button" class="btn btn-danger fw-semibold px-4 d-flex align-items-center gap-2"
                             @onclick="ConfirmDelete"
                             disabled="@(!string.IsNullOrWhiteSpace(_deleteErrorMessage))">
                         <span class="bi bi-trash3-fill"></span> Delete
@@ -273,10 +304,12 @@
     private string? _deleteErrorMessage;
 
     private bool IsSaveDisabled =>
-        _isSubmitting 
-        || _selectedBrowserFile is null 
-        || !string.IsNullOrWhiteSpace(_fileValidationError) 
+        _isSubmitting
+        || _selectedBrowserFile is null
+        || !string.IsNullOrWhiteSpace(_fileValidationError)
         || !string.IsNullOrWhiteSpace(_editErrorMessage);
+
+    private Guid? _viewingVersionId;
 
     public void Dispose()
     {
@@ -361,7 +394,7 @@
     }
 
 
-    private void EditRejectedVersion(DocumentVersion version)
+    private void EditVersion(DocumentVersion version)
     {
         _versionToEdit = version;
         _selectedBrowserFile = null;
@@ -469,6 +502,11 @@
                     return;
                 }
 
+                if (version.StoredFile is not null)
+                {
+                    context.StoredFiles.Add(version.StoredFile);
+                }
+
                 if (oldStoredFile is not null)
                 {
                     context.StoredFiles.Remove(oldStoredFile);
@@ -517,9 +555,77 @@
         using var context = await DbContextFactory.CreateDbContextAsync();
 
         _versions = await context.DocumentVersions
-            .Include(v => v.StoredFile)
+            .AsNoTracking()
             .Where(v => v.DocumentId == DocumentId && !v.IsDeleted)
             .OrderByDescending(v => v.CreatedAt)
             .ToListAsync();
+
+            
+        Logger.LogInformation("Loaded {Count} versions. StoredFileIds: {Ids}",
+    _versions.Count,
+    string.Join(", ", _versions.Select(v => $"{v.Id}:{v.StoredFileId}")));
+    }
+
+    private async Task ViewVersion(DocumentVersion version)
+    {
+        if (_viewingVersionId is not null || version.StoredFileId is null) return;
+
+        try
+        {
+            _viewingVersionId = version.Id;
+            StateHasChanged();
+
+            using var dbContext = await DbContextFactory.CreateDbContextAsync();
+
+            var storedFile = await dbContext.StoredFiles
+                .FirstOrDefaultAsync(f => f.Id == version.StoredFileId);
+
+            if (storedFile is null)
+            {
+                return;
+            }
+
+            // Only download from cloud storage if bytes aren't cached locally
+            if (storedFile.Bytes.Length == 0)
+            {
+                // Only download if the DocumentVersion has been synced with the server
+                // Only download if the DocumentVersion is fully synced with the server
+                if (version.SyncStatus != SyncStatus.Synced)
+                {
+                    return;
+                }
+
+                var downloadResponse = await ApiClient.GetDocumentVersionDownloadUrl(
+                    version.Id,
+                    inline: true);
+
+                if (downloadResponse is null || string.IsNullOrWhiteSpace(downloadResponse.Url))
+                {
+                    return;
+                }
+
+                var (bytes, downloadedContentType) = await BlobStorageClient.Download(new Uri(downloadResponse.Url));
+                storedFile.Bytes = bytes;
+                storedFile.Type = downloadedContentType;
+                await dbContext.SaveChangesAsync();
+            }
+
+            var contentType = !string.IsNullOrWhiteSpace(storedFile.Type)
+                ? storedFile.Type
+                : "application/pdf";
+
+            using var stream = new MemoryStream(storedFile.Bytes);
+            using var streamRef = new DotNetStreamReference(stream);
+            await JS.InvokeVoidAsync("openFileInNewTab", streamRef, contentType);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to open document version {VersionId}", version.Id);
+        }
+        finally
+        {
+            _viewingVersionId = null;
+            StateHasChanged();
+        }
     }
 }

@@ -1,9 +1,10 @@
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Http.Resilience;
 using Polly;
 using SqliteWasmHelper;
-using Web.Client;
 using Web.Client.Data;
+using Web.Client.Extensions;
 using Web.Client.Http;
 using Web.Client.Services;
 
@@ -30,31 +31,12 @@ builder.Services.AddHttpClient<ApiClient>(client =>
     client.BaseAddress = new Uri(baseUri, "api/");
 })
 .AddHttpMessageHandler<AntiforgeryDelegatingHandler>()
-.AddStandardResilienceHandler(options =>
-{
-    options.Retry.MaxRetryAttempts = 3;
-    options.Retry.BackoffType = DelayBackoffType.Exponential;
-    options.Retry.UseJitter = true; // Adds random jitter to prevent thundering herd
+.AddCustomResilienceHandler();
 
-    // Explicitly allow it to safely retry idempotent POST/PUT requests
-    options.Retry.ShouldHandle = new PredicateBuilder<HttpResponseMessage>()
-        .HandleResult(response =>
-            (int)response.StatusCode >= 500 
-            || response.StatusCode == System.Net.HttpStatusCode.TooManyRequests 
-            || response.StatusCode == System.Net.HttpStatusCode.RequestTimeout)
-        .Handle<HttpRequestException>();
+builder.Services.AddHttpClient<BlobStorageClient>()
+    .AddCustomResilienceHandler();
 
-    // Default is 2s
-    options.AttemptTimeout.Timeout = TimeSpan.FromSeconds(30);
-
-    // Must be >= double the AttemptTimeout (30s * 2 = 60s)
-    options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(60);
-
-    // Default is 10s
-    options.TotalRequestTimeout.Timeout = TimeSpan.FromMinutes(2);
-});
-
-// Register the sWebAssembly SQLite persistent engine factory
+// Register the WebAssembly SQLite persistent engine factory
 builder.Services.AddSqliteWasmDbContextFactory<ApplicationDbContext>(options =>
 {
     // The "Data Source" name determines the unique storage file key inside IndexedDB

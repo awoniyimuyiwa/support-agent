@@ -3,12 +3,10 @@ using Api.Contracts.Models.V1;
 using System.Net.Http.Json;
 using Web.Client.Models;
 
-namespace Web.Client;
+namespace Web.Client.Http;
 
 public class ApiClient(HttpClient httpClient)
 {
-    public HttpClient HttpClient => httpClient;
-
     /// <summary>
     /// Creates docuemnt versions
     /// </summary>
@@ -16,7 +14,7 @@ public class ApiClient(HttpClient httpClient)
         CreateDocumentVersionRequest batch,
         Guid idempotencyKey,
         CancellationToken cancellationToken = default) => PostBatch(
-            "v1/admin/document-versionss",
+            "v1/admin/document-versions",
             batch,
             idempotencyKey,
             cancellationToken);

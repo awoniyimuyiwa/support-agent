@@ -41,17 +41,20 @@ public static class BrowserFile
                 return (null, "Duplicate version detected. This file content matches that of an existing version.");
             }
 
+            var storedFile = new StoredFile
+            {
+                Id = Guid.NewGuid(),
+                Bytes = fileBytes,
+                Type = mimeType
+            };
+
             var documentVersion = new DocumentVersion
             {
                 Id = Guid.NewGuid(),
                 DocumentId = documentId,
                 ContentHash = hash,
-                StoredFile = new StoredFile
-                {
-                    Id = Guid.NewGuid(),
-                    Bytes = fileBytes,
-                    Type = mimeType
-                },
+                StoredFile = storedFile,
+                StoredFileId = storedFile.Id,   
                 IsDeleted = false,
                 SyncStatus = SyncStatus.PendingInsert
             };

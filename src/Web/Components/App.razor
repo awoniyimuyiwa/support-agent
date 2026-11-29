@@ -47,7 +47,7 @@
       bootstrapping the static shell before handing execution off to the client-side WebAssembly engine.
     *@
     <Web.Client.Routes @rendermode="InteractiveAuto" />
-   
+
     <script src="@Assets["_framework/blazor.web.js"]"></script>
 
     <!-- Read the anti-forgery cookie token for AJAX client calls -->
@@ -62,6 +62,30 @@
             window.getAntiforgeryToken = () => {
                 return getCookie(@((MarkupString)System.Text.Json.JsonSerializer.Serialize(Api.Contracts.Constants.AntiforgeryJSReadableCookieName)));
             };
+    </script>
+
+    <!-- Stream binary file bytes into an in-memory Blob URL and preview inline in a new tab -->
+    <script>
+            async function openFileInNewTab(contentStreamReference, contentType) {
+                const arrayBuffer = await contentStreamReference.arrayBuffer();
+                const blob = new Blob([arrayBuffer], { type: contentType });
+                const url = URL.createObjectURL(blob);
+
+                const newTab = window.open(url, '_blank', 'noopener,noreferrer');
+
+                // Fallback if popup blocker prevented window.open after an async download
+                if (!newTab) {
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                }
+
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+            }
     </script>
 
     <!-- Initialize PWA background behaviors -->

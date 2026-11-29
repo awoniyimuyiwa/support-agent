@@ -15,7 +15,7 @@ public sealed class RequiredNotDefaultAttribute : ValidationAttribute
 
         if (value is Guid guidValue && guidValue == Guid.Empty)
         {
-            return new ValidationResult(ErrorMessage ?? $"{validationContext.DisplayName} cannot be an empty GUID.");
+            return new ValidationResult(ErrorMessage ?? $"{validationContext.DisplayName} is requred.");
         }
 
         if (value is DateTimeOffset dateValue && dateValue == DateTimeOffset.MinValue)

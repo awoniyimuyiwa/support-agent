@@ -14,7 +14,7 @@ public record DocumentSyncRequest(
 
 public record DocumentSyncItem(
     [RequiredNotDefault] Guid Id,
-    [RequiredNotDefault] Guid CategoryId,
+    [RequiredNotDefault][Display(Name = "Category")] Guid CategoryId,
     [Required][MinLength(Domain.Shared.Constants.StringMinLength)][MaxLength(Domain.Shared.Constants.StringMaxLength)] string Name,
     [RequiredNotDefault] DateTimeOffset CreatedAt,
     [RequiredNotDefault] DateTimeOffset UpdatedAt,

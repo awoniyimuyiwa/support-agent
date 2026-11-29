@@ -9,6 +9,7 @@
 @using SqliteWasmHelper
 @using Web.Client.Data
 @using Web.Client.Extensions
+@using Web.Client.Http
 @using Web.Client.Models;
 @using Web.Client.Services
 
@@ -470,19 +471,27 @@
 
             var token = _cts?.Token ?? default;
 
-            using var context = await DbContextFactory.CreateDbContextAsync();
-            var interruptedBatch = await context.SyncBatches
-                .AsNoTracking()
-                .OrderBy(x => x.CreatedAt)
-                .FirstOrDefaultAsync(token);
-            if (interruptedBatch is not null)
-            {
-                Logger.LogWarning("Resuming stranded synchronization batch: {BatchId}", interruptedBatch.Id);
-                await ResumeBatch(interruptedBatch, token);
-                await SyncState.NotifyCompleted();
-                return;
-            }
+            List<SyncBatch> interruptedBatches;
 
+            // Scope the DbContext so the SQLite connection is closed and released before making network calls
+            using (var context = await DbContextFactory.CreateDbContextAsync())
+            {
+                interruptedBatches = await context.SyncBatches
+                    .AsNoTracking()
+                    .OrderBy(s => s.CreatedAt)
+                    .ToListAsync(token);
+            } 
+            if (interruptedBatches.Count > 0)
+            {
+                foreach (var batch in interruptedBatches)
+                {
+                    Logger.LogWarning("Resuming stranded synchronization batch: {BatchId}", batch.Id);
+                    await ResumeBatch(batch, token);
+                }
+
+                await SyncState.NotifyCompleted();
+            }
+          
             bool hasMoreData = true;
             // Keep execution sweeping through database pages until no records remain pending
             while (hasMoreData && _isOnline && !_isDisposed)

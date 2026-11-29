@@ -479,16 +479,29 @@ if (!string.IsNullOrWhiteSpace(appConfigConnectionString))
     app.UseAzureAppConfiguration();
 }
 
-if (!string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("blob")))
+if (!string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("blobs")))
 {
     app.Lifetime.ApplicationStarted.Register(async () =>
     {
-        var webAddress = builder.Configuration["WEB_HTTPS"]
-        ?? builder.Configuration["WEB_HTTP"]
-        ?? throw new InvalidOperationException("Setting WEB_HTTPS or WEB_HTTP must be explicitly specified in configurations and cannot be empty or whitespace.");
+        try
+        {
+            var webAddress = builder.Configuration["WEB_HTTPS"]
+                ?? builder.Configuration["WEB_HTTP"]
+                ?? throw new InvalidOperationException("Setting WEB_HTTPS or WEB_HTTP must be explicitly specified.");
 
-        var blobClient = app.Services.GetRequiredService<BlobServiceClient>();
-        await EnsureBlobStorageCorsAsync(blobClient, webAddress!);
+            var containerName = builder.Configuration["FileStorageOptions:DocumentsContainerName"]
+               ?? throw new InvalidOperationException("Setting FileStorageOptions:DocumentsContainerName must be explicitly specified.");
+
+            var blobClient = app.Services.GetRequiredService<BlobServiceClient>();
+            await EnsureBlobStorageReady(
+                blobClient,
+                webAddress.TrimEnd('/'), 
+                containerName);
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogError(ex, "Failed to configure Blob Storage CORS rules on startup.");
+        }
     });
 }
 
@@ -655,25 +668,31 @@ app.MapControllers()
 
 app.Run();
 
-static async Task EnsureBlobStorageCorsAsync(
+static async Task EnsureBlobStorageReady(
     BlobServiceClient client,
-    string webAddress)
+    string webAddress,
+    string containerName)
 {
-    var serviceProperties = await client.GetPropertiesAsync();
+    var containerClient = client.GetBlobContainerClient(containerName);
+    // Idempotent: Azure SDK handles 409 ContainerAlreadyExists safely across concurrent instances
+    await containerClient.CreateIfNotExistsAsync();
 
+    var serviceProperties = await client.GetPropertiesAsync();
     serviceProperties.Value.Cors.Clear();
+
+    // Required for browser direct SAS streaming
     serviceProperties.Value.Cors.Add(new BlobCorsRule
     {
         // Blazor client address
-        AllowedOrigins = webAddress, 
+        AllowedOrigins = webAddress,
 
-        // Required for browser direct SAS streaming
-        AllowedMethods = "PUT",                     
+        AllowedMethods = "GET,PUT,HEAD",
         AllowedHeaders = "x-ms-*,content-type",
         ExposedHeaders = "x-ms-*",
+
+        // Cache CORS preflight (OPTIONS) responses in the browser for 1 hour
         MaxAgeInSeconds = 3600
     });
 
     await client.SetPropertiesAsync(serviceProperties.Value);
 }
-
