@@ -1,8 +1,10 @@
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Http.Resilience;
+using Polly;
 using SqliteWasmHelper;
-using Web.Client;
 using Web.Client.Data;
+using Web.Client.Extensions;
 using Web.Client.Http;
 using Web.Client.Services;
 
@@ -28,9 +30,13 @@ builder.Services.AddHttpClient<ApiClient>(client =>
     var baseUri = new Uri(builder.HostEnvironment.BaseAddress);
     client.BaseAddress = new Uri(baseUri, "api/");
 })
-.AddHttpMessageHandler<AntiforgeryDelegatingHandler>();
+.AddHttpMessageHandler<AntiforgeryDelegatingHandler>()
+.AddCustomResilienceHandler();
 
-// Register the sWebAssembly SQLite persistent engine factory
+builder.Services.AddHttpClient<BlobStorageClient>()
+    .AddCustomResilienceHandler();
+
+// Register the WebAssembly SQLite persistent engine factory
 builder.Services.AddSqliteWasmDbContextFactory<ApplicationDbContext>(options =>
 {
     // The "Data Source" name determines the unique storage file key inside IndexedDB
@@ -39,55 +45,33 @@ builder.Services.AddSqliteWasmDbContextFactory<ApplicationDbContext>(options =>
 });
 
 builder.Services.AddSingleton(TimeProvider.System);
-builder.Services.AddScoped<ISyncService, SyncService>();
+builder.Services.AddScoped<SyncStateProvider>();
+builder.Services.AddScoped<SyncService>();
 
 var host = builder.Build();
 
 var logger = host.Services.GetRequiredService<ILogger<Program>>();
 logger.LogInformation("Web.Client WebAssembly engine has successfully booted inside the browser sandbox!");
+   
+AppDomain.CurrentDomain.UnhandledException += (sender, errorArgs) =>
+{
+    if (errorArgs.ExceptionObject is Exception exception)
+    {
+        // Instantly routes to the browser console logs
+        logger.LogError(exception, "Client side unhandled exception:{Message}", exception.Message);
 
-// Execute Async Database and Queue Validation Boot Sequence before launching the UI
-// Pass the target bootLogger instance straight down to support structural data writing loops
-await InitializeStorage(host.Services, logger);
+        // Optional: Call ApiClient inside this handler to push 
+        // stack traces back to BFF server
+    }
+};
+
+// Catch unhandled exceptions in async background tasks (like sync loops)
+TaskScheduler.UnobservedTaskException += (sender, errorArgs) =>
+{
+    logger.LogError(errorArgs.Exception, "Unhandled background task exception: {Message}", errorArgs.Exception.Message);
+
+    // Prevent background failure from potentially destabilizing the WASM runtime thread
+    errorArgs.SetObserved();
+};
 
 await host.RunAsync();
-
-/// <summary>
-/// Orchestrates pre-flight cache allocation and recovers broken sync queues at app boot time.
-/// </summary>
-static async Task InitializeStorage(IServiceProvider services, ILogger logger)
-{
-    try
-    {
-        var dbFactory = services.GetRequiredService<ISqliteWasmDbContextFactory<ApplicationDbContext>>();
-
-        using var context = await dbFactory.CreateDbContextAsync();
-
-        // Ensure the SQLite schema is initialized and up to date inside IndexedDB
-        // This creates tables dynamically on first visit without full migration baggage overhead
-        await context.Database.EnsureCreatedAsync();
-
-        // Check for Unfinished In-Flight Synchronization Operations
-        var interruptedBatch = await context.SyncBatches
-            .OrderBy(x => x.CreatedAt)
-            .FirstOrDefaultAsync();
-
-        if (interruptedBatch is not null)
-        {
-            // An active batch metadata entry was left stranded because the user closed 
-            // the tab or their battery died mid-transmission.             
-            logger.LogWarning("Interrupted data synchronization batch discovered during startup processing sequence. Stranded Idempotency Key: {BatchId}", interruptedBatch.Id);
-
-            var syncService = services.GetRequiredService<ISyncService>();
-            await syncService.ResumeInterruptedBatch(interruptedBatch.Id);
-        }
-        else
-        {
-            logger.LogInformation("Local SQLite storage engine validation finished. Outbound data synchronization queue is clean.");
-        }
-    }
-    catch (Exception ex)
-    {        
-        logger.LogError(ex, "Pre-flight client database storage initialization pass crashed.");
-    }
-}

@@ -1,0 +1,631 @@
+﻿@page "/admin/documents/{DocumentId:guid}/document-versions"
+@rendermode InteractiveAuto
+@attribute [Authorize(Roles = Domain.Shared.Constants.AdminRoleName)]
+@layout MainLayout
+
+@using Microsoft.AspNetCore.Authorization
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
+@using Web.Client.Components
+@using Web.Client.Data
+@using Web.Client.Extensions
+@using Web.Client.Http
+@using Web.Client.Services
+
+@inject ApiClient ApiClient
+@inject BlobStorageClient BlobStorageClient
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject IJSRuntime JS
+@inject ILogger<DocumentVersions> Logger
+@inject SyncStateProvider SyncState
+@inject TimeProvider TimeProvider
+
+<CustomPageTitle Value="Document Versions" />
+
+<div class="p-4 animate-fade-in">
+    <PageHeader Title="Document Versions" Subtitle="@($"Document Id: {_documentName} (#{DocumentId})")" IconClass="bi bi-file-earmark-text">
+        <ActionContent>
+            <a href="/admin/documents" class="btn btn-sm btn-outline-secondary mb-2 fw-semibold">
+                <span class="bi bi-arrow-left"></span> Documents
+            </a>
+            <button class="btn btn-primary d-flex align-items-center gap-2 shadow-sm fw-semibold" @onclick="OpenUploadModal">
+                <span class="bi bi-plus-circle"></span> Create
+            </button>
+        </ActionContent>
+    </PageHeader>
+
+    @* Global Alert Banner for Blocked Sync Retries *@
+    @if (_versions.Any(v => !string.IsNullOrWhiteSpace(v.SerializedErrors)))
+    {
+        <div class="alert alert-warning border-0 shadow-sm d-flex align-items-center gap-3 mb-4" role="alert">
+            <span class="bi bi-exclamation-triangle-fill fs-4 text-warning"></span>
+            <div>
+                <strong class="d-block">Offline Synchronisation Suspended</strong>
+                <span class="small text-secondary">One or more versions have server validation rejections. Please fix the properties outlined below to resume sync.</span>
+            </div>
+        </div>
+    }
+
+    <div class="card border-0 shadow-sm overflow-hidden mb-4">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light text-uppercase small text-uppercase text-nowrap">
+                    <tr>
+                        <th class="ps-4" style="min-width: 180px;">ID</th>
+                        <th style="width: 175px;">Content Hash</th>
+                        <th style="width: 165px;">Created At</th>
+                        <th style="width: 130px;">Sync State</th>
+                        <th class="pe-4 text-end" style="width: 140px;">Actions</th>
+                    </tr>
+                </thead>
+
+                <tbody class="small font-monospace">
+                    @if (_versions.Count == 0)
+                    {
+                        <tr>
+                            <td colspan="6" class="text-center p-5 text-muted font-sans-serif">
+                                <span class="bi bi-git fs-1 d-block mb-2 text-secondary opacity-50"></span>
+                                <span class="fw-semibold d-block">No versions found.</span>
+                            </td>
+                        </tr>
+                    }
+                    else
+                    {
+                        @foreach (var version in _versions)
+                        {
+                            <tr class="animate-fade-in @(!string.IsNullOrWhiteSpace(version.SerializedErrors) ? "table-danger-light border-start border-danger border-3" : "")">
+                                <td class="ps-4 text-secondary">#@version.Id.ToString()[..8]</td>
+                                <td class="fw-bold text-dark text-truncate" style="max-width: 200px;" title="@version.ContentHash">@version.ContentHash</td>
+                                <td class="text-secondary text-nowrap">@version.CreatedAt.ToLocalTime().ToString("G")</td>
+                                <td class="text-nowrap">
+                                    @if (!string.IsNullOrWhiteSpace(version.SerializedErrors))
+                                    {
+                                        <span class="badge bg-danger text-white border-0 shadow-sm animate-pulse" title="Validation Errors">Sync Error</span>
+                                    }
+                                    else if (version.SyncStatus == SyncStatus.PendingInsert)
+                                    {
+                                        <span class="badge bg-info text-dark border"><span class="spinner-border spinner-border-sm me-1" style="width:0.7rem; height:0.7rem;"></span> Queued</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="badge bg-light text-secondary border">@version.SyncStatus</span>
+                                    }
+                                </td>
+                                <td class="pe-4 text-end text-nowrap">
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        @if (version.SyncStatus == SyncStatus.PendingInsert)
+                                        {
+                                            var hasErrors = !string.IsNullOrWhiteSpace(version.SerializedErrors);
+                                            <button class="btn @(hasErrors ? "btn-outline-warning" : "btn-outline-secondary") btn-sm border-0 d-inline-flex align-items-center gap-1"
+                                                    @onclick="() => EditVersion(version)"
+                                                    title="@(hasErrors ? "Resolve validation errors" : "Edit pending version")">
+                                                @if (hasErrors)
+                                                {
+                                                    <span class="bi bi-exclamation-circle-fill text-danger"></span>
+                                                    <span>Resolve</span>
+                                                }
+                                                else
+                                                {
+                                                    <span class="bi bi-pencil-square"></span>
+                                                }
+                                            </button>
+                                        }
+                                        @if (version.StoredFileId is not null)
+                                        {
+                                            <button class="btn btn-outline-primary btn-sm me-1 border-0"
+                                                    @onclick="() => ViewVersion(version)"
+                                                    disabled="@(_viewingVersionId == version.Id)"
+                                                    title="View">
+                                                @if (_viewingVersionId == version.Id)
+                                                {
+                                                    <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                                                    <span>Loading...</span>
+                                                }
+                                                else
+                                                {
+                                                    <span class="bi bi-eye"></span>
+                                                }
+                                            </button>
+                                        }
+                                        <button class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(version)" title="Delete">
+                                            <span class="bi bi-trash3-fill"></span>
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+
+                            @* Inline error details tray display beneath the rejected row element *@
+                            @if (!string.IsNullOrWhiteSpace(version.SerializedErrors))
+                            {
+                                var errorMap = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(version.SerializedErrors);
+                                if (errorMap is not null && errorMap.Count > 0)
+                                {
+                                    <tr class="table-danger-light">
+                                        <td colspan="6" class="ps-5 pe-4 py-2 font-sans-serif text-danger bg-opacity-10 border-bottom">
+                                            <div class="card card-body bg-white border-danger shadow-xs py-2 mb-2">
+                                                <div class="fw-bold text-uppercase small text-secondary mb-1"><span class="bi bi-bug-fill me-1"></span> Server Validation Errors</div>
+                                                <ul class="list-unstyled mb-0 small">
+                                                    @foreach (var error in errorMap)
+                                                    {
+                                                        @foreach (var msg in error.Value)
+                                                        {
+                                                            <li class="d-flex align-items-start gap-1 text-danger">
+                                                                <span class="bi bi-dot mt-0.5"></span>
+                                                                <span><strong>@error.Key:</strong> @msg</span>
+                                                            </li>
+                                                        }
+                                                    }
+                                                </ul>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                }
+                            }
+                        }
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+@if (_showUploadModal)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <div class="modal-header bg-light">
+                    <h5 class="modal-title fw-bold text-dark">
+                        <span class="bi @(_versionToEdit is null ? "bi-plus-circle" : "bi-arrow-repeat") me-2"></span>
+                        @(_versionToEdit is null ? "Upload" : "Re-upload")
+                    </h5>
+                    <button type="button" class="btn-close" @onclick="CloseUploadModal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body py-4">
+                    @if (!string.IsNullOrWhiteSpace(_editErrorMessage))
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+                            <div>
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict</h6>
+                                <p class="mb-0 small">@_editErrorMessage</p>
+                            </div>
+                        </div>
+                    }
+
+                    <p class="small text-secondary mb-3">
+                        Select a file to attach. Only PDF and DOCX formats up to @(Web.Client.Extensions.BrowserFile.MaxMB)MB are supported.
+                    </p>
+
+                    <div class="mb-0">
+                        <label class="form-label small fw-bold text-secondary text-uppercase">
+                            Select File
+                        </label>
+                        <InputFile class="form-control" OnChange="OnInputFileSelected" />
+
+                        @if (!string.IsNullOrWhiteSpace(_fileValidationError))
+                        {
+                            <div class="text-danger small mt-2 fw-semibold">
+                                <span class="bi bi-x-circle-fill"></span> @_fileValidationError
+                            </div>
+                        }
+                    </div>
+                </div>
+                <div class="modal-footer bg-light border-0">
+                    <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUploadModal">Cancel</button>
+                    @* Disable the submission path if an active background sync collision hits *@
+                    <button type="button"
+                            class="btn btn-primary fw-semibold px-4"
+                            @onclick="Save"
+                            disabled="@IsSaveDisabled">
+                        @if (_isSubmitting)
+                        {
+                            <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>
+                            <span>@(_versionToEdit is null ? "Saving..." : "Applying...")</span>
+                        }
+                        else
+                        {
+                            <span class="bi @(_versionToEdit is null ? "bi-cloud-arrow-up-fill" : "bi-check-circle-fill") me-1"></span>
+                            <span>@(_versionToEdit is null ? "Save" : "Apply & Re-queue")</span>
+                        }
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@if (_showDeleteModal && _versionToDelete is not null)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <div class="modal-header bg-danger-subtle text-danger-emphasis">
+                    <h5 class="modal-title fw-bold d-flex align-items-center gap-2">
+                        <span class="bi bi-exclamation-triangle-fill"></span> Delete version
+                    </h5>
+                    <button type="button" class="btn-close" @onclick="CancelDelete" aria-label="Close"></button>
+                </div>
+
+                <div class="modal-body py-4">
+                    @if (!string.IsNullOrWhiteSpace(_deleteErrorMessage))
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+                            <div>
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict</h6>
+                                <p class="mb-0 small">@_deleteErrorMessage</p>
+                            </div>
+                        </div>
+                    }
+
+                    <p class="mb-2">Are you sure you want to delete this version?</p>
+                    <div class="p-3 bg-light rounded border font-monospace small text-truncate text-dark fw-bold">
+                        #@_versionToDelete.Id.ToString()[..8]
+                    </div>
+                    <p class="text-danger small mt-3 mb-0 fw-semibold">
+                        <span class="bi bi-info-circle-fill"></span> This will flag the version for background cleanup.
+                    </p>
+                </div>
+
+                <div class="modal-footer bg-light border-0">
+                    <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CancelDelete">
+                        Cancel
+                    </button>
+                    <button type="button" class="btn btn-danger fw-semibold px-4 d-flex align-items-center gap-2"
+                            @onclick="ConfirmDelete"
+                            disabled="@(!string.IsNullOrWhiteSpace(_deleteErrorMessage))">
+                        <span class="bi bi-trash3-fill"></span> Delete
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+
+@code {
+    [Parameter] public Guid DocumentId { get; set; }
+
+    private List<DocumentVersion> _versions = [];
+    private string _documentName = "Loading...";
+
+    private IBrowserFile? _selectedBrowserFile;
+    private string? _fileValidationError;
+
+    private bool _showUploadModal;
+    private bool _isSubmitting;
+
+    private DocumentVersion? _versionToEdit;
+    private string? _editErrorMessage;
+
+    private bool _showDeleteModal;
+    private DocumentVersion? _versionToDelete;
+    private string? _deleteErrorMessage;
+
+    private bool IsSaveDisabled =>
+        _isSubmitting
+        || _selectedBrowserFile is null
+        || !string.IsNullOrWhiteSpace(_fileValidationError)
+        || !string.IsNullOrWhiteSpace(_editErrorMessage);
+
+    private Guid? _viewingVersionId;
+
+    public void Dispose()
+    {
+        SyncState.OnSyncCompleted -= HandleSyncCompleted;
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (OperatingSystem.IsBrowser())
+        {
+            await LoadDocument();
+            await LoadVersions();
+            SyncState.OnSyncCompleted += HandleSyncCompleted;
+        }
+    }
+
+    private void CancelDelete()
+    {
+        _showDeleteModal = false;
+        _versionToDelete = null;
+        _deleteErrorMessage = null;
+    }
+
+    private async Task ConfirmDelete()
+    {
+        if (_versionToDelete is null) return;
+
+        var now = TimeProvider.GetUtcNow().DateTime;
+        using var context = await DbContextFactory.CreateDbContextAsync();
+        var version = await context.DocumentVersions
+            .Include(dv => dv.StoredFile)
+            .FirstOrDefaultAsync(v => v.Id == _versionToDelete.Id);
+
+        if (version is null
+            || version.IsDeleted
+            || version.ConcurrencyStamp != _versionToDelete.ConcurrencyStamp
+            || version.LocalConcurrencyStamp != _versionToDelete.LocalConcurrencyStamp)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        var entry = context.Entry(version);
+        entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _versionToDelete.ConcurrencyStamp;
+        entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _versionToDelete.LocalConcurrencyStamp;
+
+        if (version.StoredFile is not null)
+        {
+            context.StoredFiles.Remove(version.StoredFile);
+        }
+
+        if (version.SyncStatus == SyncStatus.PendingInsert)
+        {
+            // Never created on the server: remove locally (with OriginalValue stamps enforced in WHERE)
+            context.DocumentVersions.Remove(version);
+        }
+        else
+        {
+            version.IsDeleted = true;
+            version.SyncStatus = SyncStatus.PendingDelete;
+            version.UpdatedAt = now;
+            version.SerializedErrors = null;
+            version.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+        }
+
+        try
+        {
+            await context.SaveChangesAsync();
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        _showDeleteModal = false;
+        _versionToDelete = null;
+        _deleteErrorMessage = null;
+        await LoadVersions();
+    }
+
+
+    private void EditVersion(DocumentVersion version)
+    {
+        _versionToEdit = version;
+        _selectedBrowserFile = null;
+        _fileValidationError = null;
+        _showUploadModal = true;
+    }
+
+    private async Task HandleSyncCompleted()
+    {
+        await LoadVersions();
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task LoadDocument()
+    {
+        using var context = await DbContextFactory.CreateDbContextAsync();
+        var doc = await context.Documents.FindAsync(DocumentId);
+        if (doc is not null)
+        {
+            _documentName = doc.Name;
+        }
+    }
+
+    private void OnInputFileSelected(InputFileChangeEventArgs e)
+    {
+        _selectedBrowserFile = e.File;
+        _fileValidationError = _selectedBrowserFile.Validate();
+    }
+
+    private void OpenUploadModal()
+    {
+        _versionToEdit = null;
+        _selectedBrowserFile = null;
+        _fileValidationError = null;
+        _showUploadModal = true;
+    }
+
+    private void PromptDelete(DocumentVersion version)
+    {
+        _versionToDelete = version;
+        _showDeleteModal = true;
+    }
+
+    private async Task Save()
+    {
+        if (IsSaveDisabled)
+        {
+            return;
+        }
+
+        _isSubmitting = true;
+        try
+        {
+            var now = TimeProvider.GetUtcNow().DateTime;
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            var document = await context.Documents.FindAsync(DocumentId);
+            if (document is null)
+            {
+                Logger.LogError("Document doesn't exist");
+                return;
+            }
+
+            if (_versionToEdit is null)
+            {
+                var (newVersion, error) = await _selectedBrowserFile!.ComputeAndCreateVersion(
+                    context.DocumentVersions,
+                    DocumentId);
+
+                if (!string.IsNullOrWhiteSpace(error) || newVersion is null)
+                {
+                    _fileValidationError = error;
+                    return;
+                }
+
+                newVersion.CreatedAt = now;
+                newVersion.UpdatedAt = now;
+                context.DocumentVersions.Add(newVersion);
+                await context.SaveChangesAsync();
+            }
+            else
+            {
+                var version = await context.DocumentVersions
+                    .Include(v => v.StoredFile)
+                    .FirstOrDefaultAsync(v => v.Id == _versionToEdit.Id);
+                if (version is null
+                    || version.ConcurrencyStamp != _versionToEdit.ConcurrencyStamp
+                    || version.LocalConcurrencyStamp != _versionToEdit.LocalConcurrencyStamp)
+                {
+                    _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+                    StateHasChanged();
+                    return;
+                }
+
+                var oldStoredFile = version.StoredFile;
+
+                var error = await _selectedBrowserFile!.ComputeAndUpdateVersion(
+                    context.DocumentVersions,
+                    version);
+
+                if (!string.IsNullOrWhiteSpace(error))
+                {
+                    _fileValidationError = error;
+                    return;
+                }
+
+                if (version.StoredFile is not null)
+                {
+                    context.StoredFiles.Add(version.StoredFile);
+                }
+
+                if (oldStoredFile is not null)
+                {
+                    context.StoredFiles.Remove(oldStoredFile);
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(version);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _versionToEdit.ConcurrencyStamp;
+                // new stamp is already set in ComputeAndUpdateVersion
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _versionToEdit.LocalConcurrencyStamp;
+
+                version.UpdatedAt = now;
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    _editErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+                    StateHasChanged();
+                    return;
+                }
+            }
+
+            CloseUploadModal();
+            await LoadVersions();
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+
+    private void CloseUploadModal()
+    {
+        _showUploadModal = false;
+        _versionToEdit = null;
+        _fileValidationError = null;
+        _selectedBrowserFile = null;
+        _isSubmitting = false;
+    }
+
+    private async Task LoadVersions()
+    {
+        using var context = await DbContextFactory.CreateDbContextAsync();
+
+        _versions = await context.DocumentVersions
+            .AsNoTracking()
+            .Where(v => v.DocumentId == DocumentId && !v.IsDeleted)
+            .OrderByDescending(v => v.CreatedAt)
+            .ToListAsync();
+
+            
+        Logger.LogInformation("Loaded {Count} versions. StoredFileIds: {Ids}",
+    _versions.Count,
+    string.Join(", ", _versions.Select(v => $"{v.Id}:{v.StoredFileId}")));
+    }
+
+    private async Task ViewVersion(DocumentVersion version)
+    {
+        if (_viewingVersionId is not null || version.StoredFileId is null) return;
+
+        try
+        {
+            _viewingVersionId = version.Id;
+            StateHasChanged();
+
+            using var dbContext = await DbContextFactory.CreateDbContextAsync();
+
+            var storedFile = await dbContext.StoredFiles
+                .FirstOrDefaultAsync(f => f.Id == version.StoredFileId);
+
+            if (storedFile is null)
+            {
+                return;
+            }
+
+            // Only download from cloud storage if bytes aren't cached locally
+            if (storedFile.Bytes.Length == 0)
+            {
+                // Only download if the DocumentVersion has been synced with the server
+                // Only download if the DocumentVersion is fully synced with the server
+                if (version.SyncStatus != SyncStatus.Synced)
+                {
+                    return;
+                }
+
+                var downloadResponse = await ApiClient.GetDocumentVersionDownloadUrl(
+                    version.Id,
+                    inline: true);
+
+                if (downloadResponse is null || string.IsNullOrWhiteSpace(downloadResponse.Url))
+                {
+                    return;
+                }
+
+                var (bytes, downloadedContentType) = await BlobStorageClient.Download(new Uri(downloadResponse.Url));
+                storedFile.Bytes = bytes;
+                storedFile.Type = downloadedContentType;
+                await dbContext.SaveChangesAsync();
+            }
+
+            var contentType = !string.IsNullOrWhiteSpace(storedFile.Type)
+                ? storedFile.Type
+                : "application/pdf";
+
+            using var stream = new MemoryStream(storedFile.Bytes);
+            using var streamRef = new DotNetStreamReference(stream);
+            await JS.InvokeVoidAsync("openFileInNewTab", streamRef, contentType);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to open document version {VersionId}", version.Id);
+        }
+        finally
+        {
+            _viewingVersionId = null;
+            StateHasChanged();
+        }
+    }
+}

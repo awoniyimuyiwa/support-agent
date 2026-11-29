@@ -6,11 +6,14 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.OutputCaching.StackExchangeRedis;
 using Microsoft.EntityFrameworkCore;
+using Polly;
 using ServiceDefaults;
 using SqliteWasmHelper;
 using Web.Auth;
 using Web.Client;
 using Web.Client.Data;
+using Web.Client.Extensions;
+using Web.Client.Http;
 using Web.Client.Services;
 using Web.Components;
 using Web.Extensions;
@@ -173,7 +176,12 @@ builder.Services.AddHttpClient<ApiClient>(client =>
 {
     var httpContextAccessor = sp.GetRequiredService<IHttpContextAccessor>();
     return new CookieDelegatingHandler(httpContextAccessor);
-});
+})
+// Must match the exact same retry criteria as the Web.Client project
+.AddCustomResilienceHandler();
+
+builder.Services.AddHttpClient<BlobStorageClient>()
+    .AddCustomResilienceHandler();
 
 // Security and cascading auth state (For Server Pre-Rendering Protection)
 builder.Services.AddTransient<CustomAuthenticationHandler>();
@@ -192,7 +200,7 @@ builder.Services.AddAuthentication(options =>
      options.AccessDeniedPath = "/403";
 
      // Match auth cookie settings parameters with API service
-     options.Cookie.Name = Constants.AuthCookieName;
+     options.Cookie.Name = Api.Contracts.Constants.AuthCookieName;
      options.Cookie.Path = "/";
      options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
 
@@ -219,16 +227,28 @@ builder.Services.AddRazorComponents()
         options.SerializeAllClaims = true;
      });
 
+builder.Services.AddScoped<SyncStateProvider>();
+
 // Register dummy service implementations to support safe server-side pre-rendering
 builder.Services.AddDbContextFactory<ApplicationDbContext>(options =>
     options.UseSqlite("Data Source=:memory:"));
 builder.Services.AddScoped(typeof(ISqliteWasmDbContextFactory<>), typeof(ServerSqliteWasmDbContextFactory<>));
-builder.Services.AddScoped<ISyncService, ServerSyncService>();
 
 // Enable YARP mapping layers.
 builder.Services.AddHttpForwarder();
 
 var app = builder.Build();
+
+if (app.Environment.IsDevelopment())
+{
+    app.Use(async (context, next) =>
+    {
+        // Explicitly tells Chrome/Edge to allow 'unload' event handlers to execute 
+        // without throwing a permissions violation crash
+        context.Response.Headers.Append("Permissions-Policy", "unload=*");
+        await next();
+    });
+}
 
 if (!string.IsNullOrWhiteSpace(appConfigConnectionString))
 {

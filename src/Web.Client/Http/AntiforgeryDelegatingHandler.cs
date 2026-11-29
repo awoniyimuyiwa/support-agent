@@ -9,6 +9,16 @@ using System.Threading.Tasks;
 
 namespace Web.Client.Http;
 
+/// <summary>
+/// Attaches the existing browser antiforgery cookie to state-changing HTTP requests.
+///
+/// ARCHITECTURAL NOTE:
+/// 400 Bad Request retry interceptors for mid-session token invalidation (such as if server Data Protection 
+/// keys are improperly reset or wiped across deployments without preserving the existing key ring) are intentionally not implemented. 
+/// Keeping this handler simple and letting a standard reload or re-authentication resolve rare invalidations 
+/// avoids unnecessary complexity.
+/// Missing token seeding on startup is handled in Routes.razor, and identity rotations occur on login/logout.
+/// </summary>
 public class AntiforgeryDelegatingHandler(
     IJSRuntime jsRuntime,
     ILogger<AntiforgeryDelegatingHandler> logger) : DelegatingHandler
@@ -32,7 +42,7 @@ public class AntiforgeryDelegatingHandler(
                 logger.LogInformation("Attempting retrieval of antiforgery verification token out of browser cookie store.");
                 try
                 {
-                    // Fast safety check to ensure JavaScript engine has initialized the method function
+                    // Fast safety check to ensure JavaScript engine has initialized the method
                     var isFunctionRegistered = await jsRuntime.InvokeAsync<bool>(
                         "eval",
                         cancellationToken,
@@ -44,7 +54,7 @@ public class AntiforgeryDelegatingHandler(
 
                         if (!string.IsNullOrWhiteSpace(token))
                         {
-                            var headerName = Constants.AntiforgeryHeaderName;
+                            var headerName = Api.Contracts.Constants.AntiforgeryHeaderName;
 
                             if (request.Headers.Contains(headerName))
                             {

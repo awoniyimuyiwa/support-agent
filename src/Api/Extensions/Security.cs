@@ -274,8 +274,8 @@ public static class Security
             if (string.IsNullOrWhiteSpace(text)) return null;
 
             var purpose = EncryptionUtils.GetPurpose(
-                typeof(CursorListModel<T>),
-                nameof(CursorListModel<>.Next));
+                typeof(CursorListResponse<T>),
+                nameof(CursorListResponse<>.Next));
 
             try
             {
@@ -291,8 +291,7 @@ public static class Security
         }
 
         /// <summary>
-        /// Decrypts and deserializes a protected string into a synchronization <see cref="Cursor"/> 
-        /// utilizing the specific cryptographic purpose of the DeltaModel payload wrapper.
+        /// Decrypts and deserializes a protected string into a <see cref="Cursor"/> 
         /// </summary>
         /// <param name="protector">The data protector used for decryption.</param>
         /// <returns>A valid <see cref="Cursor"/> instance, or null if the input is invalid or tampered with.</returns>
@@ -301,8 +300,8 @@ public static class Security
             if (string.IsNullOrWhiteSpace(text)) return null;
 
             var purpose = EncryptionUtils.GetPurpose(
-                typeof(DeltaModel<T>),
-                nameof(DeltaModel<>.Next));
+                typeof(DeltaResponse<T>),
+                nameof(DeltaResponse<>.Next));
 
             try
             {

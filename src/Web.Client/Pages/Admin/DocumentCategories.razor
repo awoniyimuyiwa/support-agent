@@ -1,0 +1,657 @@
+﻿@page "/admin/document-categories"
+@rendermode InteractiveAuto
+@attribute [Authorize(Roles = Domain.Shared.Constants.AdminRoleName)]
+@layout MainLayout
+
+@using Microsoft.AspNetCore.Authorization
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
+@using Web.Client.Components
+@using Web.Client.Data
+@using Web.Client.Extensions
+@using Web.Client.Models
+@using Web.Client.Services
+
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject ILogger<DocumentCategories> Logger
+@inject SyncStateProvider SyncState
+@inject TimeProvider TimeProvider
+
+@implements IDisposable
+
+<CustomPageTitle Value="Document Categories" />
+
+<div class="p-4 animate-fade-in">
+    <PageHeader Title="Document Categories" Subtitle="Organize and partition files, notes, and documentation templates" IconClass="bi-tags-fill">
+        <ActionContent>
+            <button class="btn btn-primary d-flex align-items-center gap-2 shadow-sm fw-semibold" @onclick="OpenCreateModal">
+                <span class="bi bi-plus-circle"></span>
+                <span>New Category</span>
+            </button>
+        </ActionContent>
+    </PageHeader>
+
+    <!-- Search, Filter & Sorting Panel Control Bar -->
+    <div class="card border-0 shadow-sm p-3 mb-4 bg-light">
+        <div class="row g-3 align-items-end">
+            <div class="col-12 col-lg-12 col-xl">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Search</label>
+                <div class="input-group">
+                    <span class="input-group-text bg-white border-end-0"><span class="bi bi-search"></span></span>
+                    <input type="text" class="form-control border-start-0" placeholder="Search by name or description..."
+                           value="@_filter.SearchTerm" @oninput="OnSearchInputDebounced" />
+                </div>
+            </div>
+
+            <!-- Administrative Sync Status Filter Dropdown -->
+            <div class="col-6 col-lg-4 col-xl-3">
+                <label class="form-label small fw-bold text-secondary text-uppercase text-nowrap">Sync Status</label>
+                <select class="form-select" @bind="_filter.SyncStatus" @bind:after="ResetPage">
+                    <option value="">All Sync States</option>
+                    @foreach (var syncStatus in VisibleSyncStatuses)
+                    {
+                        <option value="@syncStatus">@syncStatus.DisplayName</option>
+                    }
+                </select>
+            </div>
+
+            <!-- Sorting Selector -->
+            <div class="col-6 col-lg-4 col-xl-3">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Sort By</label>
+                <select class="form-select" @bind="_filter.SortColumn" @bind:after="ApplyFilter">
+                    <option value="@nameof(DocumentCategory.Name)">Name</option>
+                    <option value="@nameof(DocumentCategory.CreatedAt)">Created Date</option>
+                    <option value="@nameof(DocumentCategory.UpdatedAt)">Updated Date</option>
+                </select>
+            </div>
+
+            <!-- Sort Direction -->
+            <div class="col-12 col-lg-4 col-xl-auto">
+                <button type="button"
+                        class="btn btn-outline-secondary w-100 fw-semibold d-flex align-items-center justify-content-center gap-2 text-nowrap"
+                        @onclick="ToggleSortDirection">
+                    <span class="bi @(_filter.SortDescending ? "bi-sort-down-alt" : "bi-sort-up")"></span>
+                    <span>@(_filter.SortDescending ? "Descending" : "Ascending")</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Data Grid -->
+    <div class="card border-0 shadow-sm overflow-hidden mb-3">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light text-secondary small text-uppercase text-nowrap">
+                    <tr>
+                        <th class="ps-4" style="width: 110px;">ID</th>
+                        <th style="min-width: 180px;">Name</th>
+                        <th style="min-width: 240px;">Description</th>
+                        <th style="width: 165px;">Created At</th>
+                        <th style="width: 165px;">Updated At</th>
+                        <th class="pe-4 text-end" style="width: 110px;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="small">
+                    @if (_categories.Count == 0)
+                    {
+                        <tr>
+                            <td colspan="6" class="text-center p-5 text-muted">
+                                <span class="bi bi-folder-x fs-1 d-block mb-2 text-secondary opacity-50"></span>
+                                <span class="fw-semibold d-block">No document categories found.</span>
+                                <span class="small">Try adjusting your search or filter, or create a new category.</span>
+                            </td>
+                        </tr>
+                    }
+                    else
+                    {
+                        @foreach (var category in _categories)
+                        {
+                            <tr class="animate-fade-in @(!string.IsNullOrWhiteSpace(category.SerializedErrors) ? "table-danger border-start border-danger border-3" : "")">
+                                <td class="ps-4 font-monospace text-secondary text-nowrap">#@category.Id.ToString()[..8]</td>
+                                <td class="fw-semibold text-dark">
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span class="text-truncate" style="max-width: 220px;" title="@category.Name">@category.Name</span>
+                                        @if (!string.IsNullOrWhiteSpace(category.SerializedErrors))
+                                        {
+                                            <span class="badge bg-danger text-white flex-shrink-0" title="Sync Rejected">Error</span>
+                                        }
+                                    </div>
+                                </td>
+                                <td class="text-truncate text-muted" style="max-width: 280px;" title="@(category.Description ?? "No description provided.")">
+                                    @(category.Description ?? "No description provided.")
+                                </td>
+                                <td class="text-secondary text-nowrap">@category.CreatedAt.ToLocalTime().ToString("g")</td>
+                                <td class="text-secondary text-nowrap">@category.UpdatedAt.ToLocalTime().ToString("g")</td>
+                                <td class="pe-4 text-end text-nowrap">
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        <button type="button" class="btn btn-outline-secondary btn-sm border-0" @onclick="() => OpenEditModal(category)" title="Edit">
+                                            <span class="bi @(!string.IsNullOrWhiteSpace(category.SerializedErrors) ? "bi-exclamation-circle-fill text-danger" : "bi-pencil-square")"></span>
+                                        </button>
+                                        <button type="button" class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(category)" title="Delete">
+                                            <span class="bi bi-trash3"></span>
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+                        }
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <Pagination @bind-PageNumber="_filter.PageNumber"
+                PageSize="DocumentCategoryFilterModel.PageSize"
+                TotalCount="_totalCount"
+                OnPageChanged="ApplyFilter" />
+</div>
+
+
+@if (_showUpsertModal)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <EditForm EditContext="@_editContext" OnValidSubmit="Save">
+                    <DataAnnotationsValidator />
+
+                    @if (_editContext!.GetValidationMessages(new FieldIdentifier(_inputModel, string.Empty)).Any())
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+
+                            <div class="flex-grow-1">
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict detected:</h6>
+                                <ul class="mb-0 ps-0 list-unstyled small text-danger">
+                                    @foreach (var message in _editContext.GetValidationMessages(new FieldIdentifier(_inputModel, string.Empty)))
+                                    {
+                                        <li>@message</li>
+                                    }
+                                </ul>
+                            </div>
+                        </div>
+                    }
+
+                    <div class="modal-header bg-light">
+                        <h5 class="modal-title fw-bold text-dark">
+                            <span class="bi @(_categoryEditedId.HasValue ? "bi-pencil-square" : "bi-plus-circle") me-2"></span>
+                            @(_categoryEditedId.HasValue ? "Edit" : "Create")
+                        </h5>
+                        <button type="button" class="btn-close" @onclick="CloseUpsertModal" aria-label="Close"></button>
+                    </div>
+
+                    <div class="modal-body py-4">
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-secondary text-uppercase">Name</label>
+                            <InputText @bind-Value="_inputModel.Name"
+                                       @oninput="e => _inputModel.Name = e.Value?.ToString() ?? string.Empty"
+                                       class="form-control"
+                                       placeholder="Enter category descriptive header" />
+                            <ValidationMessage For="@(() => _inputModel.Name)" class="text-danger small mt-1 d-block fw-semibold" />
+                        </div>
+
+                        <div class="mb-0">
+                            <label class="form-label small fw-bold text-secondary text-uppercase">Description</label>
+                            <InputTextArea @bind-Value="_inputModel.Description"
+                                           @oninput="e => _inputModel.Description = e.Value?.ToString() ?? string.Empty"
+                                           class="form-control" 
+                                           rows="3"
+                                           placeholder="Enter optional notes explaining file organization rules" />
+                            <ValidationMessage For="@(() => _inputModel.Description)" class="text-danger small mt-1 d-block fw-semibold" />
+                        </div>
+                    </div>
+
+                    <div class="modal-footer bg-light border-0">
+                        <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUpsertModal">Cancel</button>
+                        <button type="submit" class="btn btn-primary fw-semibold px-4" disabled="@(!HasChanges || _isSubmitting)">
+                            @if (_isSubmitting)
+                            {
+                                <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> @:Saving...
+                            }
+                            else
+                            {
+                                <span class="bi bi-check-circle-fill me-1"></span> @:Save
+                            }
+                        </button>
+                    </div>
+                </EditForm>
+            </div>
+        </div>
+    </div>
+}
+
+@if (_showDeleteModal && _categoryToDelete is not null)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <div class="modal-header bg-danger-subtle text-danger-emphasis">
+                    <h5 class="modal-title fw-bold d-flex align-items-center gap-2">
+                        <span class="bi bi-exclamation-triangle-fill"></span> Delete category
+                    </h5>
+                    <button type="button" class="btn-close" @onclick="CancelDelete" aria-label="Close"></button>
+                </div>
+
+                <div class="modal-body py-4">
+                    @if (!string.IsNullOrWhiteSpace(_deleteErrorMessage))
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+                            <div>
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict</h6>
+                                <p class="mb-0 small">@_deleteErrorMessage</p>
+                            </div>
+                        </div>
+                    }
+
+                    <p class="mb-2">Are you sure you want to delete this category?</p>
+                    <div class="p-3 bg-light rounded border font-monospace small text-truncate text-dark fw-bold">
+                        @_categoryToDelete.Name
+                    </div>
+                    <p class="text-danger small mt-3 mb-0 fw-semibold">
+                        <span class="bi bi-info-circle-fill"></span> This will flag the category for background cleanup.
+                    </p>
+                </div>
+
+                <div class="modal-footer bg-light border-0">
+                    <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CancelDelete">
+                        Cancel
+                    </button>
+                    <button type="button" class="btn btn-danger fw-semibold px-4 d-flex align-items-center gap-2"
+                            @onclick="ConfirmDelete"
+                            disabled="@(!string.IsNullOrWhiteSpace(_deleteErrorMessage))">
+                        <span class="bi bi-trash3-fill"></span> Delete
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private static readonly SyncStatus[] VisibleSyncStatuses =
+        [.. Enum.GetValues<SyncStatus>().Where(s => s != SyncStatus.PendingDelete)];
+
+    private List<DocumentCategory> _categories = [];
+
+    private DocumentCategoryModel _inputModel = new();
+    private DocumentCategoryModel? _originalModel;
+
+    private bool _showUpsertModal;
+    private Guid? _categoryEditedId;
+    private bool _isSubmitting;
+
+    private bool _showDeleteModal;
+    private DocumentCategory? _categoryToDelete;
+    private string? _deleteErrorMessage;
+
+    private DocumentCategoryFilterModel _filter = new();
+    private int _totalCount = 0;
+    private CancellationTokenSource? _debounceCts;
+
+    private EditContext? _editContext;
+    private ValidationMessageStore? _messageStore;
+
+    private bool HasChanges =>
+        _originalModel is not null
+        && (!string.Equals(_inputModel.Name.Trim(), _originalModel.Name.Trim(), StringComparison.Ordinal)
+            || !string.Equals(
+                _inputModel.Description?.Trim() ?? string.Empty,
+                _originalModel.Description?.Trim() ?? string.Empty,
+                StringComparison.Ordinal));
+
+    public void Dispose()
+    {
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+
+        // Unsubscribe to avoid memory leaks
+        SyncState.OnSyncCompleted -= HandleSyncCompleted;
+        if (_editContext is not null)
+        {
+            _editContext.OnFieldChanged -= HandleFieldChanged;
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (OperatingSystem.IsBrowser())
+        {
+            await ApplyFilter();
+            SyncState.OnSyncCompleted += HandleSyncCompleted;
+        }
+    }
+
+    private void CancelDelete()
+    {
+        _showDeleteModal = false;
+        _categoryToDelete = null;
+        _deleteErrorMessage = null;
+    }
+
+    private async Task ConfirmDelete()
+    {
+        if (_categoryToDelete is null) return;
+
+        var now = TimeProvider.GetUtcNow().DateTime;
+        using var context = await DbContextFactory.CreateDbContextAsync();
+        var category = await context.DocumentCategories.FindAsync(_categoryToDelete.Id);
+
+        if (category is null
+            || category.IsDeleted
+            || category.ConcurrencyStamp != _categoryToDelete.ConcurrencyStamp
+            || category.LocalConcurrencyStamp != _categoryToDelete.LocalConcurrencyStamp)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        // Ensure OriginalValue is the pre-flight stamp
+        var entry = context.Entry(category);
+        entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _categoryToDelete.ConcurrencyStamp;
+        entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _categoryToDelete.LocalConcurrencyStamp;
+
+        if (category.SyncStatus == SyncStatus.PendingInsert)
+        {
+            // Never existed on the server: remove locally (with OriginalValue stamps enforced in WHERE)
+            context.DocumentCategories.Remove(category);
+        }
+        else
+        {
+            category.IsDeleted = true;
+            category.SyncStatus = SyncStatus.PendingDelete;
+            category.UpdatedAt = now;
+            // Rotate to a new stamp
+            category.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+        }
+
+        try
+        {
+            await context.SaveChangesAsync();
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        _showDeleteModal = false;
+        _categoryToDelete = null;
+        _deleteErrorMessage = null;
+        _filter.Reset();
+        await ApplyFilter();
+    }
+
+    private void HandleFieldChanged(object? sender, FieldChangedEventArgs e)
+    {
+        if (_messageStore is null || _editContext is null) return;
+
+        // Clear only the error associated with the specific field the user modified
+        _messageStore.Clear(e.FieldIdentifier);
+
+        // Notify the UI to instantly drop the validation styling flag
+        _editContext.NotifyValidationStateChanged();
+    }
+
+    private async Task HandleSyncCompleted()
+    {
+        _filter.Reset();
+        await ApplyFilter();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task OnSearchInputDebounced(ChangeEventArgs e)
+    {
+        _filter.SearchTerm = e.Value?.ToString() ?? string.Empty;
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+        _debounceCts = new CancellationTokenSource();
+        var token = _debounceCts.Token;
+
+        try
+        {
+            await Task.Delay(300, token);
+            if (!token.IsCancellationRequested)
+            {
+                await ResetPage();
+            }
+        }
+        catch (TaskCanceledException) { }
+    }
+
+    private void OpenCreateModal()
+    {
+        _categoryEditedId = null;
+        _inputModel = new DocumentCategoryModel();
+        _originalModel = new DocumentCategoryModel();
+
+        _editContext = new EditContext(_inputModel);
+        _messageStore = new ValidationMessageStore(_editContext);
+
+        // Attach listener hook
+        _editContext.OnFieldChanged += HandleFieldChanged;
+
+        _showUpsertModal = true;
+    }
+
+    private void OpenEditModal(DocumentCategory category)
+    {
+        _categoryEditedId = category.Id;
+
+        _inputModel = new DocumentCategoryModel
+        {
+            Name = category.Name,
+            Description = category.Description,
+            ConcurrencyStamp = category.ConcurrencyStamp,
+            LocalConcurrencyStamp = category.LocalConcurrencyStamp
+        };
+
+        _originalModel = new DocumentCategoryModel
+        {
+            Name = category.Name,
+            Description = category.Description
+        };
+
+        _editContext = new EditContext(_inputModel);
+        _messageStore = new ValidationMessageStore(_editContext);
+
+        _editContext.OnFieldChanged += HandleFieldChanged;
+
+        if (!string.IsNullOrWhiteSpace(category.SerializedErrors))
+        {
+            var serverErrors = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(category.SerializedErrors);
+            if (serverErrors is not null)
+            {
+                foreach (var err in serverErrors)
+                {
+                    var fieldId = new FieldIdentifier(_inputModel, err.Key);
+                    foreach (var msg in err.Value)
+                    {
+                        _messageStore.Add(fieldId, msg);
+                    }
+                }
+                _editContext.NotifyValidationStateChanged();
+            }
+        }
+
+        _showUpsertModal = true;
+    }
+
+    private void PromptDelete(DocumentCategory category)
+    {
+        _categoryToDelete = category;
+        _showDeleteModal = true;
+    }
+
+    private async Task Save()
+    {
+        if (_isSubmitting
+            || !HasChanges
+            || _editContext is null
+            || !_editContext.Validate())
+        {
+            return;
+        }
+
+        _isSubmitting = true;
+        try
+        {
+            var trimmedName = _inputModel.Name.Trim();
+            var trimmedDescription = string.IsNullOrWhiteSpace(_inputModel.Description)
+                ? null
+                : _inputModel.Description.Trim();
+
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            var nameExists = await context.DocumentCategories
+                .AnyAsync(dc => dc.Name == trimmedName
+                            && !dc.IsDeleted
+                            && dc.Id != _categoryEditedId);
+            if (nameExists)
+            {
+                var fieldIdentifier = new FieldIdentifier(_inputModel, nameof(_inputModel.Name));
+                _messageStore!.Clear(fieldIdentifier);
+                _messageStore!.Add(fieldIdentifier, "A category with this name already exists.");
+                _editContext.NotifyValidationStateChanged();
+                return;
+            }
+
+            var now = TimeProvider.GetUtcNow().DateTime;
+
+            if (_categoryEditedId.HasValue)
+            {
+                var existingCategory = await context.DocumentCategories.FindAsync(_categoryEditedId.Value);
+
+                if (existingCategory is null
+                    || existingCategory.IsDeleted
+                    || existingCategory.ConcurrencyStamp != _inputModel.ConcurrencyStamp
+                    || existingCategory.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(existingCategory);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
+                existingCategory.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                existingCategory.Name = trimmedName;
+                existingCategory.Description = trimmedDescription;
+                existingCategory.UpdatedAt = now;
+                existingCategory.SerializedErrors = null;
+
+                // Keep PendingInsert if it hasn't been created on the server yet; otherwise mark PendingUpdate
+                if (existingCategory.SyncStatus != SyncStatus.PendingInsert)
+                {
+                    existingCategory.SyncStatus = SyncStatus.PendingUpdate;
+                }
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+            }
+            else
+            {
+                var newCategory = new DocumentCategory
+                {
+                    Id = Guid.NewGuid(),
+                    Name = trimmedName,
+                    Description = trimmedDescription,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    IsDeleted = false,
+                    LocalConcurrencyStamp = Guid.NewGuid().ToString(),
+                    SyncStatus = SyncStatus.PendingInsert
+                };
+                context.DocumentCategories.Add(newCategory);
+                await context.SaveChangesAsync();
+            }
+
+            CloseUpsertModal();
+            _filter.Reset();
+            await ApplyFilter();
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+
+    private async Task ResetPage()
+    {
+        _filter.PageNumber = 1;
+        await ApplyFilter();
+    }
+
+    private void ShowConcurrencyError()
+    {
+        var modelIdentifier = new FieldIdentifier(_inputModel, string.Empty);
+        _messageStore!.Clear(modelIdentifier);
+        _messageStore!.Add(modelIdentifier, Web.Client.Constants.ConcurrencyErrorMessage);
+        _editContext!.NotifyValidationStateChanged();
+    }
+
+    private async Task ToggleSortDirection()
+    {
+        _filter.SortDescending = !_filter.SortDescending;
+        await ApplyFilter();
+    }
+
+    private async Task ApplyFilter()
+    {
+        using var context = await DbContextFactory.CreateDbContextAsync();
+        IQueryable<DocumentCategory> query = context.DocumentCategories.Where(c => !c.IsDeleted);
+
+        if (!string.IsNullOrWhiteSpace(_filter.SearchTerm))
+        {
+            var match = $"%{_filter.SearchTerm.Trim()}%";
+            query = query.Where(c => EF.Functions.Like(c.Name, match) || EF.Functions.Like(c.Description, match));
+        }
+
+        if (_filter.SyncStatus.HasValue)
+        {
+            query = query.Where(c => c.SyncStatus == _filter.SyncStatus.Value);
+        }
+
+        query = _filter.SortColumn switch
+        {
+            nameof(DocumentCategory.CreatedAt) => _filter.SortDescending ? query.OrderByDescending(c => c.CreatedAt) : query.OrderBy(c => c.CreatedAt),
+            nameof(DocumentCategory.UpdatedAt) => _filter.SortDescending ? query.OrderByDescending(c => c.UpdatedAt) : query.OrderBy(c => c.UpdatedAt),
+            _ => _filter.SortDescending ? query.OrderByDescending(c => c.Name) : query.OrderBy(c => c.Name)
+        };
+
+        _totalCount = await query.CountAsync();
+        _categories = await query
+            .Skip((_filter.PageNumber - 1) * DocumentCategoryFilterModel.PageSize)
+            .Take(DocumentCategoryFilterModel.PageSize)
+            .ToListAsync();
+
+        StateHasChanged();
+    }
+
+    private void CloseUpsertModal()
+    {
+        if (_editContext is not null)
+        {
+            _editContext.OnFieldChanged -= HandleFieldChanged;
+        }
+
+        _showUpsertModal = false;
+        _categoryEditedId = null;
+        _editContext = null;
+        _messageStore = null;
+        _originalModel = null;
+        _isSubmitting = false;
+    }
+
+}

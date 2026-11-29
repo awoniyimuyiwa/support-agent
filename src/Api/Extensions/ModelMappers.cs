@@ -3,13 +3,12 @@ using Api.Contracts.Models.V1.BackgroundJobs;
 using Application.Contracts;
 using Domain;
 using Domain.BackgroundJobs;
-using System.Collections.Immutable;
 
 namespace Api.Extensions;
 
 public static class ModelMappers
 {
-    extension(AuditLogFilterModel model)
+    extension(AuditLogFilterRequest model)
     {
         public AuditLogFilterDto Dto =>
            new(
@@ -24,7 +23,87 @@ public static class ModelMappers
                UserId: model.UserId);
     }
 
-    extension(GetBackgroundJobFilterModel model)
+    extension(DocumentCategorySyncItem model)
+    {
+        public DocumentCategoryDto Dto =>
+            new(
+                model.Id,
+                model.Description,
+                model.Name,
+                model.CreatedAt,
+                model.UpdatedAt,
+                model.ConcurrencyStamp,
+                model.IsDeleted);
+    }
+
+    extension(DocumentCategorySyncRequest model)
+    {
+        public DocumentCategorySyncDto Dto =>
+            new(
+                [.. model.Items.Select(dc => dc.Dto)],
+                model.Behavior);
+    }
+
+    extension (DocumentSyncItem model)
+    {
+        public DocumentSyncItemDto ToSyncItemDto(IReadOnlyDictionary<Guid, long> categoryIdMap) =>
+            new(
+                model.Id,
+                new EntityDto()
+                {
+                    Id = categoryIdMap[model.CategoryId],
+                    ExternalId = model.CategoryId
+                },
+                model.Name,
+                model.CreatedAt,
+                model.UpdatedAt,
+                model.ConcurrencyStamp,
+                model.IsDeleted);
+    }
+
+    extension(DocumentSyncRequest model)
+    {
+        public DocumentSyncDto ToDto(IReadOnlyDictionary<Guid, long> categoryIdMap) =>
+            new(
+                [.. model.Items.Select(d => d.ToSyncItemDto(categoryIdMap))],
+                model.Behavior);
+    }
+
+    extension(CreateDocumentVersionRequestItem model)
+    {
+        public CreateDocumentVersionDto ToDto(IReadOnlyDictionary<Guid, long> documentIdMap) =>
+            new(
+                model.Id,
+                model.ContentHash,
+                new EntityDto()
+                {
+                    Id = documentIdMap[model.DocumentId],
+                    ExternalId = model.DocumentId
+                },
+                model.FileId,
+                model.FileType,
+                model.CreatedAt);
+    }
+
+    extension(DocumentVersionSyncRequest model)
+    {
+        public DocumentVersionSyncDto Dto =>
+            new(
+                [.. model.Items.Select(dv => dv.Dto)],
+                model.Behavior);
+    }
+
+    extension(DocumentVersionSyncRequestItem model)
+    {
+        public DocumentVersionSyncItemDto Dto =>
+            new(
+                model.Id,
+                model.UpdatedAt,
+                model.ConcurrencyStamp,
+                model.IsDeleted);
+    }
+
+    extension(GetBackgroundJobRequest model)
     {
         public GetBackgroundJobFilterDto Dto =>
            new(
@@ -39,7 +118,7 @@ public static class ModelMappers
                UpdatedTo: model.UpdatedTo);
     }
 
-    extension(RequeueBackgroundJobFilterModel model)
+    extension(RequeueBackgroundJobRequest model)
     {
         public RequeueBackgroundJobFilterDto Dto =>
            new(
@@ -56,17 +135,24 @@ public static class ModelMappers
                UpdatedTo: model.UpdatedTo);
     }
 
-    extension (TicketSyncModel model)
+    extension (TicketSyncRequestItem model)
     {
-        public TicketSyncDto Dto =>
+        public TicketSyncItemDto Dto =>
             new(
-                [.. model.Items.Select(t => t.Dto)],
-                model.Behavior);
-    } 
+                model.Id,
+                model.Description,
+                Domain.Shared.TicketPriority.Low, // default for non admins
+                Domain.Shared.TicketStatus.Open, // default for non admins
+                model.Title,
+                model.CreatedAt,
+                model.UpdatedAt,
+                model.ConcurrencyStamp,
+                model.IsDeleted);
+    }
 
-    extension (TicketModel model)
+    extension(FullTicketSyncRequestItem model)
     {
-        public TicketDto Dto =>
+        public TicketSyncItemDto Dto =>
             new(
                 model.Id,
                 model.Description,
@@ -75,10 +161,27 @@ public static class ModelMappers
                 model.Title,
                 model.CreatedAt,
                 model.UpdatedAt,
-                model.ConcurrencyStamp);
+                model.ConcurrencyStamp,
+                model.IsDeleted);
     }
 
-    extension(UserFilterModel model)
+    extension(TicketSyncRequest model)
+    {
+        public TicketSyncDto Dto =>
+            new(
+                [.. model.Items.Select(t => t.Dto)],
+                model.Behavior);
+    }
+
+    extension(FullTicketSyncRequest model)
+    {
+        public TicketSyncDto Dto =>
+            new(
+                [.. model.Items.Select(t => t.Dto)],
+                model.Behavior);
+    }
+
+    extension(UserFilterRequest model)
     {
         public UserFilterDto Dto =>
             new(

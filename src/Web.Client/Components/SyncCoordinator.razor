@@ -3,17 +3,24 @@
 
 @using System.Collections.Immutable
 @using System.Net
+@using System.Text.Json
 @using Microsoft.AspNetCore.Components.Authorization
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
 @using Web.Client.Data
+@using Web.Client.Extensions
+@using Web.Client.Http
 @using Web.Client.Models;
 @using Web.Client.Services
 
 @inject ApiClient ApiClient
-@inject IJSRuntime JS
-@inject ISyncService SyncService
 @inject AuthenticationStateProvider AuthStateProvider
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject IJSRuntime JS
 @inject ILogger<SyncCoordinator> Logger
 @inject NavigationManager Nav
+@inject SyncService SyncService
+@inject SyncStateProvider SyncState
 
 @implements IDisposable
 
@@ -38,7 +45,7 @@
                     Please pull down fresh cloud data to review and merge your data.
                 </p>
                 <div class="d-flex gap-2">
-                    <button type="button" class="btn btn-warning btn-sm fw-bold px-3 shadow-sm" @onclick="ForceManualRefresh" disabled="@_isRefreshing">
+                    <button type="button" class="btn btn-warning btn-sm fw-bold px-3 shadow-sm" @onclick="HandleManualRefresh" disabled="@_isRefreshing">
                         @if (_isRefreshing)
                         {
                             <span class="spinner-border spinner-border-sm me-2" role="status"></span>
@@ -58,34 +65,64 @@
     </div>
 }
 
-<ConflictResolutionModal TItem="WeatherForecast"                    
-    TKey="Guid"                     
-    IsOpen="_showWeatherModal"                    
-    Conflicts="_weatherConflicts"                    
-    KeySelector="@(wf => wf.Id)"                     
-    DescriptionText="Weather update values differ across attributes. Choose which specific values to preserve for each row attribute field:"                     
-    OnCancel="CancelWeather"                     
-    OnResolve="ApplyWeatherResolutions">
-    <ItemHeader Context="forecast">
-        <h6 class="mb-0 fw-bold text-primary">Weather Forecast for @forecast.Date.ToShortDateString()</h6>
-        <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">Reference Pointer: @forecast.Id</small>
-    </ItemHeader>
-</ConflictResolutionModal>
+<AuthorizeView Roles="@Domain.Shared.Constants.AdminRoleName" Context="adminContext">
+    <Authorized>
+        <ConflictResolutionModal TItem="DocumentCategory"
+                                 TKey="Guid"
+                                 IsOpen="_showDocumentCategoryModal"
+                                 Conflicts="_documentCategoryConflicts"
+                                 KeySelector="@(dc => dc.Id)"
+                                 DescriptionText="Document category values differ across attributes. Choose which specific values to preserve for each row attribute field:"
+                                 OnCancel="CancelDocumentCategories"
+                                 OnResolve="ApplyDocumentCategoryResolutions">
+            <ItemHeader Context="documentCategory">
+                <h6 class="mb-0 fw-bold text-primary">@documentCategory.Name</h6>
+                <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">Id: @documentCategory.Id</small>
+            </ItemHeader>
+        </ConflictResolutionModal>
 
-<ConflictResolutionModal TItem="Ticket"                    
-    TKey="Guid"                    
-    IsOpen="_showTicketModal"                     
-    Conflicts="_ticketConflicts"                     
-    KeySelector="@(t => t.Id)"                     
-    DescriptionText="Ticket update values differ across attributes. Choose which specific values to preserve for each row attribute field:"                     
-    OnCancel="CancelTickets"                    
-    OnResolve="ApplyTicketResolutions">
+        <ConflictResolutionModal TItem="Document"
+                                 TKey="Guid"
+                                 IsOpen="_showDocumentModal"
+                                 Conflicts="_documentConflicts"
+                                 KeySelector="@(d => d.Id)"
+                                 DescriptionText="Document values differ across attributes. Choose which specific values to preserve for each row attribute field:"
+                                 OnCancel="CancelDocuments"
+                                 OnResolve="ApplyDocumentResolutions">
+            <ItemHeader Context="document">
+                <h6 class="mb-0 fw-bold text-primary">@document.Name</h6>
+                <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">Id: @document.Id</small>
+            </ItemHeader>
+        </ConflictResolutionModal>
+
+        <ConflictResolutionModal TItem="DocumentVersion"
+                                 TKey="Guid"
+                                 IsOpen="_showDocumentVersionModal"
+                                 Conflicts="_documentVersionConflicts"
+                                 KeySelector="@(dv => dv.Id)"
+                                 DescriptionText="Document version values differ across attributes. Choose which specific values to preserve for each row attribute field:"
+                                 OnCancel="CancelDocumentVersions"
+                                 OnResolve="ApplyDocumentVersionResolutions">
+            <ItemHeader Context="documentVersion">
+                <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">Id: @documentVersion.Id</small>
+            </ItemHeader>
+        </ConflictResolutionModal>
+    </Authorized>
+</AuthorizeView>
+
+<ConflictResolutionModal TItem="Ticket"
+                         TKey="Guid"
+                         IsOpen="_showTicketModal"
+                         Conflicts="_ticketConflicts"
+                         KeySelector="@(t => t.Id)"
+                         DescriptionText="Ticket values differ across attributes. Choose which specific values to preserve for each row attribute field:"
+                         OnCancel="CancelTickets"
+                         OnResolve="ApplyTicketResolutions">
     <ItemHeader Context="ticket">
         <h6 class="mb-0 fw-bold text-primary">@ticket.Title</h6>
-        <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">System Reference Key: @ticket.Id</small>
+        <small class="text-muted font-monospace text-uppercase" style="font-size: 0.65rem;">Id: @ticket.Id</small>
     </ItemHeader>
 </ConflictResolutionModal>
-
 
 @code {
     private DotNetObjectReference<SyncCoordinator>? _objRef;
@@ -106,13 +143,23 @@
 
     private bool _isRefreshing = false;
 
-    // Weather forecast conflict States
-    private bool _showWeatherModal = false;
-    private ImmutableList<(WeatherForecast Client, WeatherForecast Server)> _weatherConflicts = [];
+    // Document conflict States
+    private bool _showDocumentModal = false;
+    private IReadOnlyCollection<(Document Client, Document Server)> _documentConflicts = [];
+
+    // Document category conflict States
+    private bool _showDocumentCategoryModal = false;
+    private IReadOnlyCollection<(DocumentCategory Client, DocumentCategory Server)> _documentCategoryConflicts = [];
+
+    // Document version conflict States
+    private bool _showDocumentVersionModal = false;
+    private IReadOnlyCollection<(DocumentVersion Client, DocumentVersion Server)> _documentVersionConflicts = [];
 
     // Ticket conflict States
     private bool _showTicketModal = false;
-    private ImmutableList<(Ticket Client, Ticket Server)> _ticketConflicts = [];
+    private IReadOnlyCollection<(Ticket Client, Ticket Server)> _ticketConflicts = [];
+
+    private bool _isResolvingConflict;
 
     public void Dispose()
     {
@@ -138,7 +185,7 @@
         if (_isDisposed) { return; }
 
         _isOnline = onlineStatus;
-        if (_isOnline && await IsUserAuthenticated())
+        if (_isOnline && await AuthStateProvider.IsAuthenticated())
         {
             await Sync();
         }
@@ -155,7 +202,7 @@
             _networkModule = await JS.InvokeAsync<IJSObjectReference>("import", "./networkListener.js");
             _isOnline = await _networkModule.InvokeAsync<bool>("registerNetworkListener", _objRef);
 
-            if (_isOnline && await IsUserAuthenticated())
+            if (_isOnline && await AuthStateProvider.IsAuthenticated())
             {
                 await Sync();
             }
@@ -171,80 +218,177 @@
     }
 
     private async Task ApplyTicketResolutions(
-        Dictionary<Guid, Dictionary<string, ResolutionChoice>> decisions)
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showTicketModal = false;
+        if (_isResolvingConflict) return;
 
-        var serverRecords = _ticketConflicts
-        .Select(x => x.Server)
-        .ToImmutableList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showTicketModal = false;
 
-        await SyncService.ApplyResolutions<Ticket>(
-            decisions,
-            serverRecords,
-            ctx => ctx.Tickets);
+            var serverRecords = _ticketConflicts
+                .Select(x => x.Server)
+                .ToImmutableList();
+
+            await SyncService.ApplyResolutions<Ticket>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Tickets);
+
+            _ticketConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
         await Sync();
     }
 
-    private async Task ApplyWeatherResolutions(
-        Dictionary<Guid, Dictionary<string, ResolutionChoice>> decisions)
+    private async Task ApplyDocumentResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        _showWeatherModal = false;
+        if (_isResolvingConflict) return;
 
-        // Extract the server records from our unified tuple structure.
-        // The server record is used as the baseline, only patching individual fields
-        // where the user explicitly chose to keep their own modifications.
-        var serverRecords = _weatherConflicts
-        .Select(x => x.Server)
-        .ToImmutableList();
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentModal = false;
 
-        // Pass the nested field-level choice map straight to the merge service
-        await SyncService.ApplyResolutions<WeatherForecast>(
-            decisions,
-            serverRecords,
-            ctx => ctx.WeatherForecasts);
+            var serverRecords = _documentConflicts
+                .Select(x => x.Server)
+                .ToList();
 
-        // Instantly force background synchronization to process choices
+            await SyncService.ApplyResolutions<Document>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Documents);
+
+            _documentConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
         await Sync();
     }
+
+    private async Task ApplyDocumentCategoryResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
+    {
+        if (_isResolvingConflict) return;
+
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentCategoryModal = false;
+
+            var serverRecords = _documentCategoryConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentCategory>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentCategories);
+
+            _documentCategoryConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
+        await Sync();
+    }
+
+    private async Task ApplyDocumentVersionResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
+    {
+        if (_isResolvingConflict) return;
+
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentVersionModal = false;
+
+            var serverRecords = _documentVersionConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentVersion>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentVersions);
+
+            _documentVersionConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
+        await Sync();
+    }
+
+    private void CancelDocuments() => _showDocumentModal = false;
+
+    private void CancelDocumentCategories() => _showDocumentCategoryModal = false;
+
+    private void CancelDocumentVersions() => _showDocumentVersionModal = false;
 
     private void CancelTickets() => _showTicketModal = false;
 
-    private void CancelWeather() => _showWeatherModal = false;
-
-    private async Task ForceManualRefresh()
+    private async Task HandleManualRefresh()
     {
         if (_isRefreshing
+            || _isSyncing
+            || _isResolvingConflict
+            || !_isOnline
             || _isDisposed) { return; }
 
-        if (!await IsUserAuthenticated()) { return; }
+        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
+        if (!authState.User.IsAuthenticated)
+        {
+            return;
+        }
+
+        var token = _cts?.Token ?? default;
+        var refreshSucceeded = false;
 
         try
         {
             _isRefreshing = true;
             StateHasChanged();
 
-            Logger.LogInformation("[SYNC SYSTEM] Executing user-triggered manual milestone refresh pass...");
+            await SyncService.FetchTicketDeltas(token);
+            if (authState.User.IsAdmin)
+            {
+                await SyncService.FetchDocumentCategoryDeltas(token);
+                await SyncService.FetchDocumentDeltas(token);
+                await SyncService.FetchDocumentVersionDeltas(token);
+            }
 
-            // Pull down server changes
-            await SyncService.FetchWeatherForecastDeltas();
-            await SyncService.FetchTicketDeltas();
-
-            // Clear the alert state banner now that the database state is synchronized
             _showRaceConditionAlert = false;
+            refreshSucceeded = true;
 
-            // Re-render the active screen layouts with the freshly pulled data baselines
-            StateHasChanged();
+            await SyncState.NotifyCompleted();
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "[SYNC ERROR] Manual milestone update request failed: {ErrorMessage}", ex.Message);
+            Logger.LogError(ex, "{Message}", ex.Message);
         }
         finally
         {
             _isRefreshing = false;
             StateHasChanged();
+        }
+
+        if (refreshSucceeded)
+        {
+            await Sync();
         }
     }
 
@@ -257,11 +401,8 @@
                 if (_isDisposed) { break; }
                 if (!_isOnline) { continue; }
 
-                // Pull the current authentication state natively
-                var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-
-                // If the user isn't logged in, skip the network call entirely!
-                if (authState.User.Identity?.IsAuthenticated != true)
+                // If the user isn't logged in, skip the network call entirely
+                if (!await AuthStateProvider.IsAuthenticated())
                 {
                     Logger.LogDebug("User is anonymous. Skipping background keepalive sync.");
                     continue;
@@ -285,6 +426,7 @@
                     else if (response.IsSuccessStatusCode)
                     {
                         Logger.LogInformation("Authentication cookie session successfully extended.");
+                        await Sync();
                     }
                     else
                     {
@@ -293,7 +435,7 @@
                 }
                 catch (HttpRequestException ex)
                 {
-                    Logger.LogError(ex, "Keepalive network check failed temporarily: {ErrorMessage}", ex.Message);
+                    Logger.LogError(ex, "{Message}", ex.Message);
                 }
             }
         }
@@ -306,10 +448,18 @@
     private async Task Sync()
     {
         if (_isSyncing
+            || _isRefreshing
+            || _isResolvingConflict
+            || _showRaceConditionAlert
             || !_isOnline
-            || _isDisposed) return;
+            || _isDisposed
+            || _showTicketModal
+            || _showDocumentModal
+            || _showDocumentCategoryModal
+            || _showDocumentVersionModal) return;
 
-        if (!await IsUserAuthenticated())
+        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
+        if (!authState.User.IsAuthenticated)
         {
             return;
         }
@@ -319,49 +469,82 @@
             _isSyncing = true;
             StateHasChanged();
 
-            // Flush local changes and unpack structural tuple result sets containing both states
-            var weatherConflicts = await SyncService.SyncPendingChanges<WeatherForecast>(
-                ctx => ctx.WeatherForecasts,
-                SyncService.SyncPendingWeatherForecastChanges);
+            var token = _cts?.Token ?? default;
 
-            var ticketConflicts = await SyncService.SyncPendingChanges<Ticket>(
-                ctx => ctx.Tickets,
-                SyncService.SyncPendingTicketChanges);
+            List<SyncBatch> interruptedBatches;
 
-            if (weatherConflicts.Any())
+            // Scope the DbContext so the SQLite connection is closed and released before making network calls
+            using (var context = await DbContextFactory.CreateDbContextAsync())
             {
-                _weatherConflicts = weatherConflicts;
-                _showWeatherModal = true;
-            }
-
-            if (ticketConflicts.Any())
+                interruptedBatches = await context.SyncBatches
+                    .AsNoTracking()
+                    .OrderBy(s => s.CreatedAt)
+                    .ToListAsync(token);
+            } 
+            if (interruptedBatches.Count > 0)
             {
-                _ticketConflicts = ticketConflicts;
-                _showTicketModal = true;
-            }
+                foreach (var batch in interruptedBatches)
+                {
+                    Logger.LogWarning("Resuming stranded synchronization batch: {BatchId}", batch.Id);
+                    await ResumeBatch(batch, token);
+                }
 
-            // Fetch incremental delta changes
-            await SyncService.FetchWeatherForecastDeltas();
-            await SyncService.FetchTicketDeltas();
+                await SyncState.NotifyCompleted();
+            }
+          
+            bool hasMoreData = true;
+            // Keep execution sweeping through database pages until no records remain pending
+            while (hasMoreData && _isOnline && !_isDisposed)
+            {
+                var processedUserSync = await RunSync(token);
+
+                if (_showTicketModal)
+                {
+                    await SyncState.NotifyCompleted();
+                    break;
+                }
+
+                var processedAdminSync = false;
+                if (authState.User.IsAdmin)
+                {
+                    processedAdminSync = await RunAllSync(token);
+                }
+
+                // Determine if any operations processed data (implying there might be more batches)
+                hasMoreData = processedUserSync || processedAdminSync;
+
+                if (_showDocumentModal
+                    || _showDocumentCategoryModal
+                    || _showDocumentVersionModal)
+                {
+                    await SyncState.NotifyCompleted();
+                    break;
+                }
+
+                await SyncState.NotifyCompleted();
+
+                if (hasMoreData)
+                {
+                    // Throttling step: Yield thread to keep Blazor fluid and let network rest
+                    await Task.Delay(200, token);
+                }
+            }
         }
         catch (HttpRequestException ex)
         {
             if (ex.StatusCode == HttpStatusCode.Conflict)
             {
-                // Mid-flight collision intercepted!
-                // Turn on the user-facing alert state. Do not execute background downloads
                 _showRaceConditionAlert = true;
-
-                Logger.LogInformation("[SYNC SYSTEM] Mid-flight collision intercepted! Running automatic baseline download refresh...{0}");
+                Logger.LogError(ex, "{Message}", ex.Message);
             }
             else
             {
-                Logger.LogError(ex, "Background bidirectional sync failed: {ErrorMessage}", ex.Message);
+                Logger.LogError(ex, "{Message}", ex.Message);
             }
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Background bidirectional sync failed: {ErrorMessage}", ex.Message);
+            Logger.LogError(ex, "{Message}", ex.Message);
         }
         finally
         {
@@ -370,11 +553,169 @@
         }
     }
 
-    private async Task<bool> IsUserAuthenticated()
+    private async Task<bool> RunSync(CancellationToken cancellationToken)
     {
-        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-        return authState.User.Identity?.IsAuthenticated == true;
+        return await SyncTickets(batchId: null, cancellationToken);
     }
+
+    private async Task<bool> RunAllSync(CancellationToken cancellationToken)
+    {
+        var hasMoreData = false;
+
+        hasMoreData |= await SyncDocumentCategories(batchId: null, cancellationToken);
+        if (_showDocumentCategoryModal) return true;
+
+        hasMoreData |= await SyncDocuments(batchId: null, cancellationToken);
+        if (_showDocumentModal) return true;
+
+        hasMoreData |= await SyncService.UploadDocumentVersionFiles(batchId: null, cancellationToken);
+        hasMoreData |= await SyncService.CreateDocumentVersions(batchId: null, cancellationToken);
+
+        hasMoreData |= await SyncDocumentVersions(batchId: null, cancellationToken);
+        if (_showDocumentVersionModal) return true;
+
+        return hasMoreData;
+    }
+
+    private async Task ResumeBatch(SyncBatch batch, CancellationToken cancellationToken)
+    {
+        List<Guid> entityIds;
+        bool hasEntities = false;
+
+        using var dbContext = await DbContextFactory.CreateDbContextAsync();
+
+        try
+        {
+            entityIds = JsonSerializer.Deserialize<List<Guid>>(batch.SerializedEntityIds) ?? [];
+        }
+        catch (JsonException)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        if (entityIds.Count == 0)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        // Check if matching records still reside locally before routing
+        if (batch.EntityTypeName == nameof(Document))
+            hasEntities = await dbContext.Documents.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(DocumentCategory))
+            hasEntities = await dbContext.DocumentCategories.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(DocumentVersion))
+            hasEntities = await dbContext.DocumentVersions.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+        else if (batch.EntityTypeName == nameof(Ticket))
+            hasEntities = await dbContext.Tickets.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+
+        if (!hasEntities)
+        {
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return;
+        }
+
+        if (batch.Type == SyncType.UploadFiles)
+        {
+            if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncService.UploadDocumentVersionFiles(batch.Id, cancellationToken);
+            }
+        }
+        else if (batch.Type == SyncType.Create)
+        {
+            if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncService.CreateDocumentVersions(batch.Id, cancellationToken);
+            }
+        }
+        else if (batch.Type == SyncType.Sync)
+        {
+            if (batch.EntityTypeName == nameof(Document))
+            {
+                await SyncDocuments(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(DocumentCategory))
+            {
+                await SyncDocumentCategories(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(DocumentVersion))
+            {
+                await SyncDocumentVersions(batch.Id, cancellationToken);
+            }
+            else if (batch.EntityTypeName == nameof(Ticket))
+            {
+                await SyncTickets(batch.Id, cancellationToken);
+            }
+        }
+        else
+        {
+            Logger.LogInformation("Unknown batch type: {entityTypeName}", batch.EntityTypeName);
+            dbContext.SyncBatches.Remove(batch);
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private async Task<bool> SyncTickets(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncTickets(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _ticketConflicts = conflicts;
+            _showTicketModal = true;
+            return true;
+        }
+
+        await SyncService.FetchTicketDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocumentCategories(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocumentCategories(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentCategoryConflicts = conflicts;
+            _showDocumentCategoryModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentCategoryDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocuments(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocuments(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentConflicts = conflicts;
+            _showDocumentModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncDocumentVersions(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var (conflicts, hasMore) = await SyncService.SyncDocumentVersions(batchId, cancellationToken);
+        if (conflicts.Any())
+        {
+            _documentVersionConflicts = conflicts;
+            _showDocumentVersionModal = true;
+            return true;
+        }
+
+        await SyncService.FetchDocumentVersionDeltas(cancellationToken);
+        return hasMore;
+    }
+
 
     private async Task UnregisterNetworkListenersAsync(IJSObjectReference module)
     {
@@ -385,7 +726,7 @@
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Error tearing down JS modules safely: {ErrorMessage}", ex.Message);
+            Logger.LogError(ex, "{Message}", ex.Message);
         }
     }
 }

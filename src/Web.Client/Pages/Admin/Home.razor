@@ -1,29 +1,260 @@
 ﻿@page "/admin"
 @rendermode InteractiveAuto
-@attribute [Authorize(Roles = "Admin")]
+@attribute [Authorize(Roles = Domain.Shared.Constants.AdminRoleName)]
 @layout MainLayout
 
+@using Domain.Shared
 @using Microsoft.AspNetCore.Authorization
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
 @using Web.Client.Components
+@using Web.Client.Data
+@using Web.Client.Services
+
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbFactory
+@inject SyncStateProvider SyncState
 
 <CustomPageTitle Value="Admin Dashboard" />
 
 <div class="p-4 animate-fade-in">
-    <div class="d-flex align-items-center gap-3 mb-4">
-        <div class="bg-primary-subtle text-primary rounded p-2.5 d-inline-flex align-items-center justify-content-center shadow-sm">
-            <span class="bi bi-shield-lock-fill fs-3"></span>
+    <div class="d-flex align-items-center justify-content-between flex-wrap gap-3 mb-4">
+        <div class="d-flex align-items-center gap-3">
+            <div class="bg-primary-subtle text-primary rounded p-3 d-inline-flex align-items-center justify-content-center shadow-sm">
+                <span class="bi bi-shield-lock-fill fs-3"></span>
+            </div>
+            <div>
+                <h1 class="h3 fw-bold mb-0">Control Panel</h1>
+                <small class="text-secondary">Admin Hub</small>
+            </div>
         </div>
-        <div>
-            <h1 class="h3 fw-bold mb-0">System Control Panel</h1>
-            <small class="text-secondary">Root Infrastructure & Management Hub</small>
+        <button class="btn btn-white border shadow-sm btn-sm fw-semibold d-flex align-items-center gap-2" @onclick="RefreshStats" disabled="@_isLoading">
+            <span class="bi bi-arrow-clockwise @_refreshingClass"></span> Refresh
+        </button>
+    </div>
+
+    @if (_isLoading)
+    {
+        <!-- Smooth layout skeleton loader preventing immediate layout crash/zeros on server prerender -->
+        <div class="d-flex flex-column align-items-center justify-content-center my-5 py-5 text-secondary">
+            <div class="spinner-border text-primary mb-3" role="status"></div>
+            <span class="small fw-semibold text-uppercase tracking-wider">Loading...</span>
         </div>
-    </div>
-    
-    <div class="card border-0 shadow-sm p-4 bg-light">
-        <h4 class="fw-bold text-dark mb-2">Administrative Workspace</h4>
-        <p class="text-secondary mb-0">
-            If you are reading this text, your role-based routing controls have integrated 
-            successfully. Welcome to the root administrative container!
-        </p>
-    </div>
+    }
+    else
+    {
+        <!-- 📊 KPI -->
+        <div class="row g-3 mb-4">
+            <!-- Local Health -->
+            <div class="col-12 col-lg-6 col-xl-3">
+                <div class="card border-0 shadow-sm p-3 h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="small text-uppercase fw-bold text-secondary">Sync Queue Changes</span>
+                        <span class="bg-warning-subtle text-warning border border-warning-subtle rounded-pill px-2 py-1 small fw-semibold">
+                            Offline Cache
+                        </span>
+                    </div>
+                    <div class="d-flex align-items-end justify-content-between gap-3 mt-auto">
+                        <div>
+                            <h2 class="fw-bold mb-1">@_localPendingInserts</h2>
+                            <p class="small text-secondary mb-0">Pending changes waiting to push upstream</p>
+                        </div>
+                        <span class="bi bi-cloud-arrow-up-fill fs-1 text-warning flex-shrink-0 lh-1"></span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Open Tickets -->
+            <div class="col-12 col-lg-6 col-xl-3">
+                <div class="card border-0 shadow-sm p-3 h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="small text-uppercase fw-bold text-secondary">Open Tickets</span>
+                        <span class="bg-danger-subtle text-danger border border-danger-subtle rounded-pill px-2 py-1 small fw-semibold">
+                            Active Issues
+                        </span>
+                    </div>
+                    <div class="d-flex align-items-end justify-content-between gap-3 mt-auto">
+                        <div>
+                            <h2 class="fw-bold mb-1">@_openTicketsCount</h2>
+                            <p class="small text-secondary mb-0">Unresolved client issues assigned to workspace</p>
+                        </div>
+                        <span class="bi bi-ticket-perforated-fill fs-1 text-danger flex-shrink-0 lh-1"></span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Document Vault -->
+            <div class="col-12 col-lg-6 col-xl-3">
+                <div class="card border-0 shadow-sm p-3 h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="small text-uppercase fw-bold text-secondary">Active Versions</span>
+                        <span class="bg-success-subtle text-success border border-success-subtle rounded-pill px-2 py-1 small fw-semibold">
+                            Database Live
+                        </span>
+                    </div>
+                    <div class="d-flex align-items-end justify-content-between gap-3 mt-auto">
+                        <div>
+                            <h2 class="fw-bold mb-1">@_totalActiveVersions</h2>
+                            <p class="small text-secondary mb-0">Synchronized metadata files in client views</p>
+                        </div>
+                        <span class="bi bi-file-earmark-text-fill fs-1 text-success flex-shrink-0 lh-1"></span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Synced File Cache -->
+            <div class="col-12 col-lg-6 col-xl-3">
+                <div class="card border-0 shadow-sm p-3 h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="small text-uppercase fw-bold text-secondary">Synced File Cache</span>
+                        <span class="bg-primary-subtle text-primary border border-primary-subtle rounded-pill px-2 py-1 small fw-semibold">
+                            SQLite Blobs
+                        </span>
+                    </div>
+                    <div class="d-flex align-items-end justify-content-between gap-3 mt-auto">
+                        <div>
+                            <h2 class="fw-bold mb-1">@_cachedFileCount</h2>
+                            <p class="small text-secondary mb-0">Synced files cached locally for offline viewing</p>
+                        </div>
+                        <span class="bi bi-database-fill-check fs-1 text-primary flex-shrink-0 lh-1"></span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ⚙️ Infrastructure Quick Panel Controls -->
+        <div class="row g-4">
+            <!-- Left Column: Operations State Overview -->
+            <div class="col-12 col-lg-8">
+                <div class="card border-0 shadow-sm p-4 h-100">
+                    <h5 class="fw-bold text-dark mb-3 d-flex align-items-center gap-2">
+                        <span class="bi bi-activity text-primary"></span> Core Management Console
+                    </h5>
+                    <p class="text-secondary small mb-4">
+                        Your administrative console communicates directly with the background SQLite WASM data pipeline.
+                        Initialize tasks, check sync ledgers, or transition views utilizing the shortcuts below.
+                    </p>
+
+                    <div class="row g-3">
+                        <div class="col-12 col-sm-6">
+                            <a href="/admin/documents" class="btn btn-light border p-3 w-100 text-start h-100 d-flex flex-column justify-content-center shadow-xs">
+                                <div class="fw-bold text-dark mb-1"><span class="bi bi-folder-fill text-warning me-2"></span> Documents Portal</div>
+                                <small class="text-muted">Manage system directories and file version records.</small>
+                            </a>
+                        </div>
+                        <div class="col-12 col-sm-6">
+                            <a href="/admin/tickets" class="btn btn-light border p-3 w-100 text-start h-100 d-flex flex-column justify-content-center shadow-xs">
+                                <div class="fw-bold text-dark mb-1"><span class="bi bi-ticket-perforated-fill text-success me-2"></span> Tickets Desk</div>
+                                <small class="text-muted">Review incoming customer requests and ticket queues.</small>
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Column: Local Database Storage Controls -->
+            <div class="col-12 col-lg-4">
+                <div class="card border-0 shadow-sm p-4 bg-light border-start border-3 border-primary h-100">
+                    <h5 class="fw-bold text-dark mb-2">Device Storage Sandbox</h5>
+                    <p class="text-secondary small mb-4">
+                        Your offline datasets are stored fully client-side via IndexedDB boundaries.
+                    </p>
+
+                    <div class="mt-4 pt-2">
+                        <button @onclick="HandleDatabasePurge"
+                                disabled="@(_cachedFileCount == 0)"
+                                type="button"
+                                class="btn @(_cachedFileCount == 0 ? "btn-outline-secondary" : "btn-outline-danger") btn-sm w-100 fw-semibold d-flex align-items-center justify-content-center gap-2">
+                            <span class="bi bi-trash3-fill"></span> Clear Synced File Cache
+                        </button>
+
+                        <div class="form-text text-muted small mt-1 text-center">
+                            Removes local copies of uploaded files to free space. Unsynced uploads are kept, and cleared files can be re-downloaded anytime.
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
 </div>
+
+
+@code {
+    private int _localPendingInserts = 0;
+    private int _openTicketsCount = 0;
+    private int _totalActiveVersions = 0;
+    private int _cachedFileCount = 0;
+    private string _refreshingClass = "";
+    private bool _isLoading = true;
+
+    public void Dispose()
+    {
+        SyncState.OnSyncCompleted -= HandleSyncCompleted;
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (OperatingSystem.IsBrowser())
+        {
+            await LoadStats();
+            SyncState.OnSyncCompleted += HandleSyncCompleted;
+            _isLoading = false;
+        }
+    }
+
+    private async Task HandleSyncCompleted()
+    {
+        await RefreshStats();
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task RefreshStats()
+    {
+        _isLoading = true;
+        _refreshingClass = "spin-animation";
+        StateHasChanged();
+        await Task.Yield();
+
+        await LoadStats();
+
+        await Task.Delay(300); // Visual buffer for action confirmation
+        _isLoading = false;
+        _refreshingClass = "";
+    }
+
+    private async Task LoadStats()
+    {
+        using var context = await DbFactory.CreateDbContextAsync();
+        var pendingDocumentCategories = await context.DocumentCategories.CountAsync(t => t.SyncStatus != SyncStatus.Synced);
+        var pendingTickets = await context.Tickets.CountAsync(t => t.SyncStatus != SyncStatus.Synced);
+        var pendingVersions = await context.DocumentVersions.CountAsync(v => v.SyncStatus != SyncStatus.Synced);
+
+        _localPendingInserts = pendingDocumentCategories + pendingTickets + pendingVersions;
+
+        _openTicketsCount = await context.Tickets.CountAsync(t => !t.IsDeleted && t.Status != TicketStatus.Closed);
+
+        _totalActiveVersions = await context.DocumentVersions.CountAsync(v => !v.IsDeleted);
+
+        // Heavy binary arrays cached on-device (already synced to server, safe to clear)
+        _cachedFileCount = await context.DocumentVersions
+            .Where(v => v.SyncStatus == SyncStatus.Synced && v.StoredFileId != null)
+            .Join(context.StoredFiles, v => v.StoredFileId, s => s.Id, (v, s) => s)
+            .CountAsync(s => s.Bytes.Length >= 1);
+    }
+
+    private async Task HandleDatabasePurge()
+    {
+        using var context = await DbFactory.CreateDbContextAsync();
+
+        // Only clear cached bytes for uploaded files
+        var syncedFileIds = context.DocumentVersions
+            .Where(v => v.SyncStatus == SyncStatus.Synced && v.StoredFileId != null)
+            .Select(v => v.StoredFileId!.Value);
+
+        await context.StoredFiles
+            .Where(s => syncedFileIds.Contains(s.Id) && s.Bytes.Length >= 1)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.Bytes, Array.Empty<byte>()));
+
+        await LoadStats();
+    }
+}

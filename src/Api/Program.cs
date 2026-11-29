@@ -1,8 +1,13 @@
+using AgentGovernance;
+using AgentGovernance.Policy;
+using AgentGuard.Core.Builders;
+using AgentGuard.Core.ChatClient;
+using AgentGuard.Pii;
 using Api;
+using Api.AI;
 using Api.Attributes;
 using Api.BackgroundServices;
 using Api.Contracts.Extensions;
-using Api.Contracts.Models.V1;
 using Api.Contracts.Options;
 using Api.Controllers.V1;
 using Api.Conventions;
@@ -18,6 +23,8 @@ using Application.Extensions;
 using Asp.Versioning;
 using Azure.Core;
 using Azure.Identity;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Domain;
 using Infrastructure.EntityFrameworkCore.Extensions;
 using MaxMind.GeoIP2;
@@ -26,7 +33,10 @@ using Medallion.Threading.Postgres;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.StackExchangeRedis;
+using OllamaSharp;
 using Polly;
 using Polly.Retry;
 using Polly.Timeout;
@@ -91,8 +101,15 @@ if (!string.IsNullOrWhiteSpace(appConfigConnectionString))
 
 // Changing the app name value will invalidate existing cache entries, rate limiting keys,
 // auth tickets and data protection keys.
-var appName = builder.Configuration.GetValue<string>("AppName")
-    ?? throw new InvalidOperationException("Setting 'AppName' is missing from configuration.");
+// Inside your Program.cs file
+string appName = !string.IsNullOrWhiteSpace(builder.Configuration.GetValue<string>("AppName"))
+    ? builder.Configuration.GetValue<string>("AppName")!
+    : throw new InvalidOperationException("Setting 'AppName' must be explicitly specified in configurations and cannot be empty or whitespace.");
+
+builder.Services.AddOptions<AiOptions>()
+    .Bind(builder.Configuration.GetSection(AiOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
 
 builder.Services.AddOptions<AuditLogOptions>()
     .Bind(builder.Configuration.GetSection(AuditLogOptions.SectionName))
@@ -106,6 +123,11 @@ builder.Services.AddOptions<BackgroundJobOptions>()
 
 builder.Services.AddOptions<CustomDataProtectionOptions>()
     .Bind(builder.Configuration.GetSection(CustomDataProtectionOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services.AddOptions<FileStorageOptions>()
+    .BindConfiguration(FileStorageOptions.SectionName)
     .ValidateDataAnnotations()
     .ValidateOnStart();
 
@@ -200,7 +222,7 @@ var cacheVersion = builder.Configuration.GetValue<string>("CacheOptions:Version"
 var cachePrefix = $"{appName}:{cacheVersion}:";
 
 // Let Aspire initialize the core telemetry, metrics, and connection pools natively.
-builder.AddRedisClient("Redis");
+builder.AddRedisClient("redis");
 
 // Find Aspire's original registration descriptor in the collection list
 var aspireRedisDescriptor = builder.Services.FirstOrDefault(d => d.ServiceType == typeof(IConnectionMultiplexer));
@@ -211,13 +233,13 @@ if (aspireRedisDescriptor is not null)
 
     // re-register it as a KEYED service under a unique string name!
     // This safely isolates Aspire's original factory away from default lookups.
-    builder.Services.AddKeyedSingleton<IConnectionMultiplexer>("UnprefixedRedis",
+    builder.Services.AddKeyedSingleton("UnprefixedRedis",
         (sp, key) => (IConnectionMultiplexer)aspireRedisDescriptor.ImplementationFactory!.Invoke(sp));
 }
 
 // Register the default IConnectionMultiplexer that all third-party packages will pull.
 // Because it calls the KEYED service explicitly, there is zero risk of an infinite loop
-builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
+builder.Services.AddSingleton(sp =>
 {
     var underlyingRedis = sp.GetRequiredKeyedService<IConnectionMultiplexer>("UnprefixedRedis");
     return underlyingRedis.WithCustomKeyPrefix(cachePrefix);
@@ -236,9 +258,72 @@ builder.Services.AddOptions<RedisCacheOptions>()
 
 builder.Services.AddStackExchangeRedisCache(_ => { });
 
+// Let Aspire initialize the core telemetry, metrics, and connection pools natively.
+builder.AddAzureBlobServiceClient("blobs");
+
+
+builder.Services.AddSingleton(sp =>
+{
+    return new GovernanceKernel(new GovernanceOptions
+    {
+        // Points to the YAML file where enterprise guardrails live
+        PolicyPaths = ["AI/policies/default.yml"],
+
+        ConflictStrategy = ConflictResolutionStrategy.DenyOverrides,
+        EnableRings = true,
+        EnablePromptInjectionDetection = true,
+        EnableCircuitBreaker = true
+    });
+});
+
+// Let Aspire initialize the core telemetry, metrics, and connection pools natively.
+builder.AddOllamaApiClient("ollama");
+
+var aiOptions = builder.Configuration.GetSection(AiOptions.SectionName).Get<AiOptions>()
+    ?? throw new InvalidOperationException("Critical Configuration Section 'AiOptions' is missing.");
+
+builder.Services.AddEmbeddingGenerator(sp => {
+    var client = sp.GetRequiredService<OllamaApiClient>();
+    client.SelectedModel = aiOptions.EmbeddingModelName;
+    return client;
+});
+
+builder.Services.AddChatClient(sp => {
+    var coreClient = sp.GetRequiredService<OllamaApiClient>();
+    coreClient.SelectedModel = aiOptions.ChatModelName;
+   
+    IChatClient chatClient = coreClient;
+
+    chatClient = chatClient    
+    .AsBuilder()   
+    .UseLogging()   
+    .Use(inner => new CustomDelegatingChatClient(    
+        inner,    
+        sp.GetRequiredService<GovernanceKernel>()))    
+    .Build();
+
+    // This ensures AgentGuard acts as the outermost shield. It cleans incoming 
+    // prompts (PII & injection screening) BEFORE your middleware does access checks!
+    return chatClient
+    .UseAgentGuard(new GuardrailPolicyBuilder()    
+    .NormalizeInput()    
+    .BlockPromptInjection()    
+    .LimitInputTokens(aiOptions.MaxSafeInputTokens)
+    .LimitOutputTokens(aiOptions.MaxOutputTokens)
+    .RedactPii()    
+    .Build());
+});
+
+
+builder.Services.AddScoped<TicketResolutionTools>();
+
+builder.Services.AddTransient<SupportAgent>();
+
 builder.AddEntityFrameworkServices();
 
 builder.Services.AddApplicationServices();
+
+builder.Services.AddScoped<IFileStorageService, FileStorageService>();
 
 // Configure distributed lock provider here, SQL server, Postgresql or Redis. Zookeeper requires ZooKeeperNetEx library
 builder.Services.AddSingleton<IDistributedLockProvider>(
@@ -394,6 +479,32 @@ if (!string.IsNullOrWhiteSpace(appConfigConnectionString))
     app.UseAzureAppConfiguration();
 }
 
+if (!string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("blobs")))
+{
+    app.Lifetime.ApplicationStarted.Register(async () =>
+    {
+        try
+        {
+            var webAddress = builder.Configuration["WEB_HTTPS"]
+                ?? builder.Configuration["WEB_HTTP"]
+                ?? throw new InvalidOperationException("Setting WEB_HTTPS or WEB_HTTP must be explicitly specified.");
+
+            var containerName = builder.Configuration["FileStorageOptions:DocumentsContainerName"]
+               ?? throw new InvalidOperationException("Setting FileStorageOptions:DocumentsContainerName must be explicitly specified.");
+
+            var blobClient = app.Services.GetRequiredService<BlobServiceClient>();
+            await EnsureBlobStorageReady(
+                blobClient,
+                webAddress.TrimEnd('/'), 
+                containerName);
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogError(ex, "Failed to configure Blob Storage CORS rules on startup.");
+        }
+    });
+}
+
 // Clear platform signatures dynamically regardless of the underlying OS
 app.Use(async (context, next) =>
 {
@@ -483,7 +594,7 @@ app.Use(async (context, next) =>
 {
     // Expose the W3C Trace ID in the response header to correlate client requests with server-side telemetry.
     var traceId = Activity.Current?.TraceId.ToString() ?? context.TraceIdentifier;
-    context.Response.Headers.Append(Api.Constants.TraceIdHeaderName, traceId);
+    context.Response.Headers.Append(Constants.TraceIdHeaderName, traceId);
     await next();
 });
 
@@ -506,6 +617,35 @@ app.Use(async (context, next) =>
 
 app.UseRequestTimeouts();
 app.UseAuthentication();
+
+app.Use(async (context, next) =>
+{
+    // The browser sent the auth cookie, yet authentication failed (e.g., Redis session was cleared)
+    if (context.Request.Cookies.ContainsKey(Api.Contracts.Constants.AuthCookieName)
+        && context.User.Identity?.IsAuthenticated != true)
+    {
+        if (context.Request.Path.Value?.EndsWith("/auth/antiforgery-token", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            context.Response.Cookies.Delete(
+                Api.Contracts.Constants.AuthCookieName,
+                new CookieOptions
+                {
+                    Path = "/",
+                    Secure = true,
+                    HttpOnly = true,
+                    SameSite = SameSiteMode.Strict
+                });
+        }
+        else
+        {
+            var signInManager = context.RequestServices.GetRequiredService<SignInManager<ApplicationUser>>();
+            await signInManager.SignOutAsync();
+        }
+    }
+
+    await next();
+});
+
 app.UseAuthorization();
 app.UseRateLimiter();
 
@@ -526,29 +666,33 @@ v1Group.AddEndpointFilter<AntiforgeryFilter>()
 app.MapControllers()
     .RequireRateLimiting(Constants.UserRateLimitPolicyName);
 
-string[] summaries = ["Freezing", "Bracing", "Chilly", "Cool", "Mild", "Warm", "Balmy", "Hot", "Sweltering", "Scorching"];
-v1Group.MapGet("/weather-forecasts", (TimeProvider timeProvider) =>
-{
-    var dateTime = timeProvider.GetUtcNow().DateTime;
-
-    var forecast = Enumerable
-        .Range(1, 5)
-        .Select(index => new WeatherForecastModel
-        (
-            Guid.NewGuid(),
-            // Now loops cleanly over the static local variable tracking snapshot
-            DateOnly.FromDateTime(dateTime.AddDays(index)),
-            summaries[Random.Shared.Next(summaries.Length)],
-            Random.Shared.Next(-20, 55),
-            Guid.NewGuid().ToString(),
-            false
-        ))
-        .ToArray();
-
-    return forecast;
-})
-.WithName("GetWeatherForecast")
-.WithTags("WeatherForecasts");
-
-
 app.Run();
+
+static async Task EnsureBlobStorageReady(
+    BlobServiceClient client,
+    string webAddress,
+    string containerName)
+{
+    var containerClient = client.GetBlobContainerClient(containerName);
+    // Idempotent: Azure SDK handles 409 ContainerAlreadyExists safely across concurrent instances
+    await containerClient.CreateIfNotExistsAsync();
+
+    var serviceProperties = await client.GetPropertiesAsync();
+    serviceProperties.Value.Cors.Clear();
+
+    // Required for browser direct SAS streaming
+    serviceProperties.Value.Cors.Add(new BlobCorsRule
+    {
+        // Blazor client address
+        AllowedOrigins = webAddress,
+
+        AllowedMethods = "GET,PUT,HEAD",
+        AllowedHeaders = "x-ms-*,content-type",
+        ExposedHeaders = "x-ms-*",
+
+        // Cache CORS preflight (OPTIONS) responses in the browser for 1 hour
+        MaxAgeInSeconds = 3600
+    });
+
+    await client.SetPropertiesAsync(serviceProperties.Value);
+}

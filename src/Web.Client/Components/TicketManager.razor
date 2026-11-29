@@ -1,0 +1,801 @@
+﻿@using Domain.Shared
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
+@using Web.Client.Data
+@using Web.Client.Extensions
+@using Web.Client.Models
+@using Web.Client.Services
+
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject ILogger<TicketManager> Logger
+@inject SyncStateProvider SyncState
+@inject TimeProvider TimeProvider
+
+@implements IDisposable
+
+<div class="p-4 animate-fade-in">
+    <PageHeader Title="@Title" Subtitle="@Subtitle" IconClass="bi-ticket-perforated fs-3">
+        <ActionContent>
+            <button class="btn btn-primary d-flex align-items-center gap-2 shadow-sm fw-semibold" @onclick="OpenCreateModal">
+                <span class="bi bi-plus-circle"></span>
+                <span>New Ticket</span>
+            </button>
+        </ActionContent>
+    </PageHeader>
+
+    <!-- Search, Filter & Sort Control Panel -->
+    <div class="card border-0 shadow-sm p-3 mb-4 bg-light">
+        <div class="row g-3 align-items-end">
+            <div class="col-12 col-lg-6 col-xxl">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Search</label>
+                <div class="input-group">
+                    <span class="input-group-text bg-white border-end-0"><span class="bi bi-search"></span></span>
+                    <input type="text" class="form-control border-start-0" placeholder="Search title or details..."
+                           value="@_filter.SearchTerm" @oninput="OnSearchInputDebounced" />
+                </div>
+            </div>
+
+            <div class="col-6 col-lg-3 col-xxl-2">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Priority</label>
+                <select class="form-select" @bind="_filter.Priority" @bind:after="ResetPage">
+                    <option value="">Priorities</option>
+                    @foreach (var priority in Enum.GetValues<TicketPriority>())
+                    {
+                        <option value="@priority">@priority.ToString()</option>
+                    }
+                </select>
+            </div>
+
+            <div class="col-6 col-lg-3 col-xxl-2">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Status</label>
+                <select class="form-select" @bind="_filter.Status" @bind:after="ResetPage">
+                    <option value="">Statuses</option>
+                    @foreach (var status in Enum.GetValues<TicketStatus>())
+                    {
+                        <option value="@status">@status.DisplayName</option>
+                    }
+                </select>
+            </div>
+
+            <div class="col-6 col-lg-4 col-xxl-2">
+                <label class="form-label small fw-bold text-secondary text-uppercase text-nowrap">Sync Status</label>
+                <select class="form-select" @bind="_filter.SyncStatus" @bind:after="ResetPage">
+                    <option value="">Sync States</option>
+                    @foreach (var syncStatus in VisibleSyncStatuses)
+                    {
+                        <option value="@syncStatus">@syncStatus.DisplayName</option>
+                    }
+                </select>
+            </div>
+
+            <!-- Sort Column -->
+            <div class="col-6 col-lg-4 col-xxl-2">
+                <label class="form-label small fw-bold text-secondary text-uppercase">Sort By</label>
+                <select class="form-select" @bind="_filter.SortColumn" @bind:after="ApplyFilter">
+                    <option value="@nameof(Ticket.CreatedAt)">Created At</option>
+                    <option value="@nameof(Ticket.Priority)">Priority</option>
+                    <option value="@nameof(Ticket.Status)">Status</option>
+                    <option value="@nameof(Ticket.Title)">Title</option>
+                </select>
+            </div>
+
+            <!-- Sort Order -->
+            <div class="col-12 col-lg-4 col-xxl-auto">
+                <button type="button"
+                        class="btn btn-outline-secondary w-100 fw-semibold d-flex align-items-center justify-content-center gap-2 text-nowrap"
+                        @onclick="ToggleSortDirection">
+                    <span class="bi @(_filter.SortDescending ? "bi-sort-down-alt" : "bi-sort-up")"></span>
+                    <span>@(_filter.SortDescending ? "Descending" : "Ascending")</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Data Grid -->
+    <div class="card border-0 shadow-sm overflow-hidden mb-3">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light text-secondary small text-uppercase text-nowrap">
+                    <tr>
+                        <th class="ps-4" style="width: 110px;">ID</th>
+                        <th style="min-width: 180px;">Title</th>
+                        <th style="min-width: 220px;">Description</th>
+                        <th style="width: 120px;">Priority</th>
+                        <th style="width: 120px;">Status</th>
+                        @if (_isAdmin)
+                        {
+                            <th style="width: 130px;">Sync State</th>
+                        }
+                        <th class="pe-4 text-end" style="width: 120px;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="small">
+                    @if (_tickets.Count == 0)
+                    {
+                        <tr>
+                            <td colspan="@(_isAdmin ? 7 : 6)" class="text-center p-5 text-muted">
+                                <span class="bi bi-folder-x fs-1 d-block mb-2 text-secondary opacity-50"></span>
+                                <span class="fw-semibold d-block">No tickets found.</span>
+                                <span class="small">Try adjusting your search or filter, or create a new ticket.</span>
+                            </td>
+                        </tr>
+                    }
+                    else
+                    {
+                        @foreach (var ticket in _tickets)
+                        {
+                            @* Highlight rows containing outstanding background server sync errors *@
+                            <tr class="animate-fade-in @(!string.IsNullOrWhiteSpace(ticket.SerializedErrors) ? "table-danger border-start border-danger border-3" : "")">
+                                <td class="ps-4 font-monospace text-secondary text-nowrap">#@ticket.Id.ToString()[..8]</td>
+                                <td class="fw-semibold text-dark">
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span class="text-truncate" style="max-width: 220px;" title="@ticket.Title">@ticket.Title</span>
+                                        @if (!string.IsNullOrWhiteSpace(ticket.SerializedErrors))
+                                        {
+                                            <span class="badge bg-danger text-white flex-shrink-0" title="Sync Rejected">Error</span>
+                                        }
+                                    </div>
+                                </td>
+                                <td class="text-truncate text-muted" style="max-width: 260px;" title="@ticket.Description">@ticket.Description</td>
+                                <td class="text-nowrap"><TicketPriorityBadge Priority="ticket.Priority" /></td>
+                                <td class="text-nowrap"><TicketStatusBadge Status="ticket.Status" /></td>
+                                @if (_isAdmin)
+                                {
+                                    <td class="text-nowrap">
+                                        @if (!string.IsNullOrWhiteSpace(ticket.SerializedErrors))
+                                        {
+                                            <span class="badge bg-danger text-white border-0">Sync Error</span>
+                                        }
+                                        else if (ticket.SyncStatus == SyncStatus.PendingInsert || ticket.SyncStatus == SyncStatus.PendingUpdate)
+                                        {
+                                            <span class="badge bg-info text-dark border">
+                                                <span class="spinner-border spinner-border-sm me-1" style="width: 0.7rem; height: 0.7rem;"></span> Queued
+                                            </span>
+                                        }
+                                        else
+                                        {
+                                            <span class="badge bg-dark-subtle text-dark-emphasis font-monospace">@ticket.SyncStatus</span>
+                                        }
+                                    </td>
+                                }
+                                <td class="pe-4 text-end text-nowrap">
+                                    <!-- Mutation Guard Rule Locks: Admins skip constraints; standard users can mutate only if Open -->
+                                    @if (_isAdmin || ticket.Status == TicketStatus.Open)
+                                    {
+                                        <div class="d-inline-flex align-items-center gap-1">
+                                            <button type="button" class="btn btn-outline-secondary btn-sm border-0" @onclick="() => OpenEditModal(ticket)" title="Edit">
+                                                <span class="bi @(!string.IsNullOrWhiteSpace(ticket.SerializedErrors) ? "bi-exclamation-circle-fill text-danger" : "bi-pencil-square")"></span>
+                                            </button>
+                                            <button type="button" class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(ticket)" title="Delete">
+                                                <span class="bi bi-trash3"></span>
+                                            </button>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <span class="text-muted small px-2 fst-italic"><span class="bi bi-lock-fill me-1"></span>Locked</span>
+                                    }
+                                </td>
+                            </tr>
+
+                            @* Inline background error display tray *@
+                            @if (!string.IsNullOrWhiteSpace(ticket.SerializedErrors))
+                            {
+                                var errorMap = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(ticket.SerializedErrors);
+                                if (errorMap is not null && errorMap.Count > 0)
+                                {
+                                    <tr class="table-danger">
+                                        <td colspan="@(_isAdmin ? 7 : 6)" class="ps-5 pe-4 py-2 text-danger border-bottom text-wrap">
+                                            <div class="card card-body bg-white border-danger shadow-sm py-2 mb-1">
+                                                <div class="fw-bold text-uppercase small text-secondary mb-1">
+                                                    <span class="bi bi-bug-fill me-1"></span> Server Rejection Reasons
+                                                </div>
+                                                <ul class="list-unstyled mb-0 small">
+                                                    @foreach (var error in errorMap)
+                                                    {
+                                                        @foreach (var msg in error.Value)
+                                                        {
+                                                            <li class="d-flex align-items-start gap-1 text-danger">
+                                                                <span class="bi bi-dot"></span>
+                                                                <span><strong>@error.Key:</strong> @msg</span>
+                                                            </li>
+                                                        }
+                                                    }
+                                                </ul>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                }
+                            }
+                        }
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <Pagination @bind-PageNumber="_filter.PageNumber"
+                PageSize="TicketFilterModel.PageSize"
+                TotalCount="_totalCount"
+                OnPageChanged="ApplyFilter" />
+</div>
+
+@if (_showUpsertModal)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0, 0, 0, 0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered modal-lg" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <EditForm EditContext="@_editContext" OnValidSubmit="Submit">
+                    <DataAnnotationsValidator />
+
+                    @if (_editContext!.GetValidationMessages(new FieldIdentifier(_inputModel, string.Empty)).Any())
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+
+                            <div class="flex-grow-1">
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict detected:</h6>
+                                <ul class="mb-0 ps-0 list-unstyled small text-danger">
+                                    @foreach (var message in _editContext.GetValidationMessages(new FieldIdentifier(_inputModel, string.Empty)))
+                                    {
+                                        <li>@message</li>
+                                    }
+                                </ul>
+                            </div>
+                        </div>
+                    }
+
+                    <div class="modal-header bg-light">
+                        <h5 class="modal-title fw-bold text-dark">
+                            <span class="bi @(_ticketEditedId.HasValue ? "bi-pencil-square" : "bi-plus-circle") me-2"></span>
+                            @(_ticketEditedId.HasValue ? "Edit Ticket" : "Open Ticket")
+                        </h5>
+                        <button type="button" class="btn-close" @onclick="CloseUpsertModal" aria-label="Close"></button>
+                    </div>
+
+                    <div class="modal-body py-4">
+                        @* Title Input Area *@
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-secondary text-uppercase">Title</label>
+                            <InputText @bind-Value="_inputModel.Title"
+                                       @oninput="e => _inputModel.Title = e.Value?.ToString() ?? string.Empty"
+                                       class="form-control"
+                                       placeholder="Summary subject headline..." />
+                            <ValidationMessage For="() => _inputModel.Title" class="text-danger small mt-1 d-block fw-semibold" />
+                        </div>
+
+                        @* Administrative Control Field Mappings *@
+                        @if (_isAdmin)
+                        {
+                            <div class="row g-3 mb-3">
+                                <div class="col-md-6">
+                                    <label class="form-label small fw-bold text-secondary text-uppercase">Priority</label>
+                                    <InputSelect class="form-select" @bind-Value="_inputModel.Priority">
+                                        @foreach (var val in Enum.GetValues<TicketPriority>())
+                                        {
+                                            <option value="@val">@val.ToString()</option>
+                                        }
+                                    </InputSelect>
+                                    <ValidationMessage For="() => _inputModel.Priority" class="text-danger small mt-1 d-block fw-semibold" />
+                                </div>
+
+                                <div class="col-md-6">
+                                    <label class="form-label small fw-bold text-secondary text-uppercase">Status</label>
+                                    <InputSelect class="form-select" @bind-Value="_inputModel.Status">
+                                        @foreach (var val in Enum.GetValues<TicketStatus>())
+                                        {
+                                            <option value="@val">@val.ToString()</option>
+                                        }
+                                    </InputSelect>
+                                    <ValidationMessage For="() => _inputModel.Status" class="text-danger small mt-1 d-block fw-semibold" />
+                                </div>
+                            </div>
+                        }
+
+                        <div class="mb-0">
+                            <label class="form-label small fw-bold text-secondary text-uppercase">Description</label>
+                            <InputTextArea @bind-Value="_inputModel.Description"
+                                           @oninput="e => _inputModel.Description = e.Value?.ToString() ?? string.Empty"
+                                           class="form-control" 
+                                           rows="5"
+                                           placeholder="Provide log metrics or requirements explicitly..." />
+                            <ValidationMessage For="() => _inputModel.Description" class="text-danger small mt-1 d-block fw-semibold" />
+                        </div>
+                    </div>
+
+                    <div class="modal-footer bg-light border-0">
+                        <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CloseUpsertModal">
+                            Cancel
+                        </button>
+                        <button type="submit" class="btn btn-primary fw-semibold px-4 d-flex align-items-center gap-2" disabled="@(!HasChanges || _isSubmitting)">
+                            @if (_isSubmitting)
+                            {
+                                <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> @:Saving...
+                            }
+                            else
+                            {
+                                <span class="bi bi-check-circle-fill"></span> @:Save
+                            }
+                        </button>
+                    </div>
+                </EditForm>
+            </div>
+        </div>
+    </div>
+}
+
+@if (_showDeleteModal && _ticketToDelete is not null)
+{
+    <div class="modal fade show d-block" tabindex="-1" style="background: rgba(0,0,0,0.5);" role="dialog">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content border-0 shadow-lg">
+                <div class="modal-header bg-danger-subtle text-danger-emphasis">
+                    <h5 class="modal-title fw-bold d-flex align-items-center gap-2">
+                        <span class="bi bi-exclamation-triangle-fill"></span> Delete ticket
+                    </h5>
+                    <button type="button" class="btn-close" @onclick="CancelDelete" aria-label="Close"></button>
+                </div>
+
+                <div class="modal-body py-4">
+                    @if (!string.IsNullOrWhiteSpace(_deleteErrorMessage))
+                    {
+                        <div class="alert alert-danger d-flex align-items-start gap-2 shadow-sm border-0 mb-4 animate-fade-in" role="alert">
+                            <span class="bi bi-exclamation-triangle-fill fs-5 flex-shrink-0 mt-0.5" aria-hidden="true"></span>
+                            <div>
+                                <h6 class="alert-heading fw-bold mb-1">Concurrency Conflict</h6>
+                                <p class="mb-0 small">@_deleteErrorMessage</p>
+                            </div>
+                        </div>
+                    }
+
+                    <p class="mb-2">Are you sure you want to delete this ticket?</p>
+                    <div class="p-3 bg-light rounded border font-monospace small text-truncate text-dark fw-bold">
+                        @_ticketToDelete.Title
+                    </div>
+                    <p class="text-danger small mt-3 mb-0 fw-semibold">
+                        <span class="bi bi-info-circle-fill"></span> This will flag the ticket for background cleanup.
+                    </p>
+                </div>
+
+                <div class="modal-footer bg-light border-0">
+                    <button type="button" class="btn btn-outline-secondary fw-semibold px-4" @onclick="CancelDelete">
+                        Cancel
+                    </button>
+                    @* Disable the delete button if a concurrency error hits to prevent duplicate clicks *@
+                    <button type="button" class="btn btn-danger fw-semibold px-4 d-flex align-items-center gap-2"
+                            @onclick="ConfirmDelete"
+                            disabled="@(!string.IsNullOrWhiteSpace(_deleteErrorMessage))">
+                        <span class="bi bi-trash3-fill"></span> Delete
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private static readonly SyncStatus[] VisibleSyncStatuses =
+        [.. Enum.GetValues<SyncStatus>().Where(s => s != SyncStatus.PendingDelete)];
+
+    [CascadingParameter] private Task<AuthenticationState> AuthStateTask { get; set; } = default!;
+    [Parameter, EditorRequired] public string Title { get; set; } = "Tickets";
+    [Parameter, EditorRequired] public string Subtitle { get; set; } = "Manage tickets";
+
+    private List<Ticket> _tickets = [];
+
+    private TicketModel _inputModel = new();
+    private TicketModel? _originalModel;
+
+    private bool _showUpsertModal;
+    private Guid? _ticketEditedId;
+    private bool _isSubmitting;
+
+    private bool _showDeleteModal;
+    private Ticket? _ticketToDelete;
+    private string? _deleteErrorMessage;
+
+    private TicketFilterModel _filter = new();
+    private int _totalCount;
+    private CancellationTokenSource? _debounceCts;
+
+    private bool _isAdmin;
+    private Guid _userId;
+
+    // Infrastructure components managing form states and sync message overrides
+    private EditContext? _editContext;
+    private ValidationMessageStore? _messageStore;
+
+    private bool HasChanges =>
+        _originalModel is not null
+        && (!string.Equals(_inputModel.Title.Trim(), _originalModel.Title.Trim(), StringComparison.Ordinal)
+            || !string.Equals(_inputModel.Description.Trim(), _originalModel.Description.Trim(), StringComparison.Ordinal)
+            || _inputModel.Priority != _originalModel.Priority
+            || _inputModel.Status != _originalModel.Status);
+
+    public void Dispose()
+    {
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+
+        SyncState.OnSyncCompleted -= HandleSyncCompleted;
+        if (_editContext is not null)
+        {
+            _editContext.OnFieldChanged -= HandleFieldChanged;
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        var authState = await AuthStateTask;
+        var user = authState.User;
+        _isAdmin = user.IsAdmin;
+        _userId = user.Id!.Value;
+
+        if (OperatingSystem.IsBrowser())
+        {
+            await ApplyFilter();
+            SyncState.OnSyncCompleted += HandleSyncCompleted;
+        }
+    }
+
+    private void CancelDelete()
+    {
+        _showDeleteModal = false;
+        _ticketToDelete = null;
+        _deleteErrorMessage = null;
+    }
+
+    private async Task ConfirmDelete()
+    {
+        if (_ticketToDelete is null) return;
+
+        var now = TimeProvider.GetUtcNow().DateTime;
+        using var context = await DbContextFactory.CreateDbContextAsync();
+        var ticket = await context.Tickets.FindAsync(_ticketToDelete.Id);
+
+        if (ticket is null
+            || ticket.IsDeleted
+            || ticket.ConcurrencyStamp != _ticketToDelete.ConcurrencyStamp
+            || ticket.LocalConcurrencyStamp != _ticketToDelete.LocalConcurrencyStamp)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        if (!_isAdmin && ticket.Status != TicketStatus.Open)
+        {
+            _showDeleteModal = false;
+            _ticketToDelete = null;
+            _deleteErrorMessage = null;
+            return;
+        }
+
+        // Ensure OriginalValue is the pre-flight stamp
+        var entry = context.Entry(ticket);
+        entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _ticketToDelete.ConcurrencyStamp;
+        entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _ticketToDelete.LocalConcurrencyStamp;
+
+        if (ticket.SyncStatus == SyncStatus.PendingInsert)
+        {
+            // Never created on the server: remove locally (with OriginalValue stamps enforced in WHERE)
+            context.Tickets.Remove(ticket);
+        }
+        else
+        {
+            ticket.IsDeleted = true;
+            ticket.SyncStatus = SyncStatus.PendingDelete;
+            ticket.UpdatedAt = now;
+            ticket.SerializedErrors = null;
+            // Rotate to new stamp
+            ticket.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+        }
+
+        try
+        {
+            await context.SaveChangesAsync();
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _deleteErrorMessage = Web.Client.Constants.ConcurrencyErrorMessage;
+            StateHasChanged();
+            return;
+        }
+
+        _showDeleteModal = false;
+        _ticketToDelete = null;
+        _deleteErrorMessage = null;
+        _filter.Reset();
+        await ApplyFilter();
+    }
+
+    // Intercepts edits to clear target field error messages instantly
+    private void HandleFieldChanged(object? sender, FieldChangedEventArgs e)
+    {
+        if (_messageStore is null || _editContext is null) return;
+        _messageStore.Clear(e.FieldIdentifier);
+        _editContext.NotifyValidationStateChanged();
+    }
+
+    private async Task HandleSyncCompleted()
+    {
+        _filter.Reset();
+        await ApplyFilter();
+
+        // Marshal to the UI dispatcher thread
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task OnSearchInputDebounced(ChangeEventArgs e)
+    {
+        _filter.SearchTerm = e.Value?.ToString() ?? string.Empty;
+
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+
+        _debounceCts = new CancellationTokenSource();
+        var token = _debounceCts.Token;
+
+        try
+        {
+            await Task.Delay(300, token);
+            if (!token.IsCancellationRequested)
+            {
+                await ResetPage();
+            }
+        }
+        catch (TaskCanceledException) { }
+    }
+
+    private void OpenCreateModal()
+    {
+        _ticketEditedId = null;
+        _inputModel = new TicketModel();
+        _originalModel = new TicketModel();
+
+        _editContext = new EditContext(_inputModel);
+        _messageStore = new ValidationMessageStore(_editContext);
+        _editContext.OnFieldChanged += HandleFieldChanged;
+
+        _showUpsertModal = true;
+    }
+
+    private void OpenEditModal(Ticket ticket)
+    {
+        if (!_isAdmin && ticket.Status != TicketStatus.Open) return;
+
+        _ticketEditedId = ticket.Id;
+
+        _inputModel = new TicketModel
+        {
+            Title = ticket.Title,
+            Description = ticket.Description,
+            Priority = ticket.Priority,
+            Status = ticket.Status,
+            ConcurrencyStamp = ticket.ConcurrencyStamp,
+            LocalConcurrencyStamp = ticket.LocalConcurrencyStamp
+        };
+
+        _originalModel = new TicketModel
+        {
+            Title = ticket.Title,
+            Description = ticket.Description,
+            Priority = ticket.Priority,
+            Status = ticket.Status
+        };
+
+        _editContext = new EditContext(_inputModel);
+        _messageStore = new ValidationMessageStore(_editContext);
+        _editContext.OnFieldChanged += HandleFieldChanged;
+
+        // Unpack outstanding server validation synchronization failures into UI inputs
+        if (!string.IsNullOrWhiteSpace(ticket.SerializedErrors))
+        {
+            var serverErrors = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(ticket.SerializedErrors);
+            if (serverErrors is not null)
+            {
+                foreach (var err in serverErrors)
+                {
+                    var fieldId = new FieldIdentifier(_inputModel, err.Key);
+                    foreach (var msg in err.Value)
+                    {
+                        _messageStore.Add(fieldId, msg);
+                    }
+                }
+                _editContext.NotifyValidationStateChanged();
+            }
+        }
+
+        _showUpsertModal = true;
+    }
+
+    private void PromptDelete(Ticket ticket)
+    {
+        if (!_isAdmin && ticket.Status != TicketStatus.Open) return;
+
+        _ticketToDelete = ticket;
+        _showDeleteModal = true;
+    }
+
+    private async Task Submit()
+    {
+        if (_isSubmitting
+            || !HasChanges
+            || _editContext is null
+            || !_editContext.Validate())
+        {
+            return;
+        }
+
+        _isSubmitting = true;
+        try
+        {
+            var now = TimeProvider.GetUtcNow().DateTime;
+
+            using var context = await DbContextFactory.CreateDbContextAsync();
+
+            if (_ticketEditedId.HasValue)
+            {
+                var existing = await context.Tickets.FindAsync(_ticketEditedId.Value);
+
+                if (existing is null
+                    || existing.IsDeleted
+                    || existing.ConcurrencyStamp != _inputModel.ConcurrencyStamp
+                    || existing.LocalConcurrencyStamp != _inputModel.LocalConcurrencyStamp)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+
+                if (!_isAdmin && existing.Status != TicketStatus.Open)
+                {
+                    CloseUpsertModal();
+                    return;
+                }
+
+                // Ensure OriginalValue is the pre-flight stamp and rotate to a new stamp
+                var entry = context.Entry(existing);
+                entry.Property(nameof(ISyncableEntity.ConcurrencyStamp)).OriginalValue = _inputModel.ConcurrencyStamp;
+                entry.Property(nameof(ISyncableEntity.LocalConcurrencyStamp)).OriginalValue = _inputModel.LocalConcurrencyStamp;
+                existing.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+                existing.Description = _inputModel.Description.Trim();
+                existing.Title = _inputModel.Title.Trim();
+                existing.UpdatedAt = now;
+                existing.SerializedErrors = null;
+
+                // Keep PendingInsert if it hasn't been created on the server yet
+                if (existing.SyncStatus != SyncStatus.PendingInsert)
+                {
+                    existing.SyncStatus = SyncStatus.PendingUpdate;
+                }
+
+                if (_isAdmin)
+                {
+                    existing.Priority = _inputModel.Priority;
+                    existing.Status = _inputModel.Status;
+                }
+
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    ShowConcurrencyError();
+                    return;
+                }
+            }
+            else
+            {
+                var newTicket = new Ticket
+                {
+                    Id = Guid.NewGuid(),
+                    Description = _inputModel.Description.Trim(),
+                    CreatedByUserId = _userId,
+                    Priority = _isAdmin ? _inputModel.Priority : TicketPriority.Low,
+                    Title = _inputModel.Title.Trim(),
+                    Status = TicketStatus.Open,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    IsDeleted = false,
+                    LocalConcurrencyStamp = Guid.NewGuid().ToString(),
+                    SyncStatus = SyncStatus.PendingInsert
+                };
+
+                context.Tickets.Add(newTicket);
+                await context.SaveChangesAsync();
+            }
+
+            CloseUpsertModal();
+            _filter.Reset();
+            await ApplyFilter();
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+
+    private async Task ResetPage()
+    {
+        _filter.PageNumber = 1;
+        await ApplyFilter();
+    }
+
+    private void ShowConcurrencyError()
+    {
+        var modelIdentifier = new FieldIdentifier(_inputModel, string.Empty);
+        _messageStore!.Clear(modelIdentifier);
+        _messageStore!.Add(modelIdentifier, Web.Client.Constants.ConcurrencyErrorMessage);
+        _editContext!.NotifyValidationStateChanged();
+    }
+
+    private async Task ToggleSortDirection()
+    {
+        _filter.SortDescending = !_filter.SortDescending;
+        await ApplyFilter();
+    }
+
+    private async Task ApplyFilter()
+    {
+        using var context = await DbContextFactory.CreateDbContextAsync();
+
+        IQueryable<Ticket> query = context.Tickets
+            .Where(t => t.SyncStatus != SyncStatus.PendingDelete && !t.IsDeleted);
+        if (!_isAdmin)
+        {
+            query = query.Where(t => t.CreatedByUserId == _userId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_filter.SearchTerm))
+        {
+            var matchTerm = $"%{_filter.SearchTerm.Trim()}%";
+            query = query.Where(t => EF.Functions.Like(t.Title, matchTerm) || EF.Functions.Like(t.Description, matchTerm));
+        }
+
+        if (_filter.Priority.HasValue)
+        {
+            query = query.Where(t => t.Priority == _filter.Priority.Value);
+        }
+        if (_filter.Status.HasValue)
+        {
+            query = query.Where(t => t.Status == _filter.Status.Value);
+        }
+        if (_filter.SyncStatus.HasValue)
+        {
+            query = query.Where(t => t.SyncStatus == _filter.SyncStatus.Value);
+        }
+
+        query = _filter.SortColumn switch
+        {
+            nameof(Ticket.Title) => _filter.SortDescending ? query.OrderByDescending(t => t.Title) : query.OrderBy(t => t.Title),
+            nameof(Ticket.Priority) => _filter.SortDescending ? query.OrderByDescending(t => t.Priority) : query.OrderBy(t => t.Priority),
+            nameof(Ticket.Status) => _filter.SortDescending ? query.OrderByDescending(t => t.Status) : query.OrderBy(t => t.Status),
+            _ => _filter.SortDescending ? query.OrderByDescending(t => t.CreatedAt) : query.OrderBy(t => t.CreatedAt)
+        };
+
+        _totalCount = await query.CountAsync();
+        _tickets = await query
+            .Skip((_filter.PageNumber - 1) * TicketFilterModel.PageSize)
+            .Take(TicketFilterModel.PageSize)
+            .ToListAsync();
+
+        StateHasChanged();
+    }
+
+    private void CloseUpsertModal()
+    {
+        if (_editContext is not null)
+        {
+            _editContext.OnFieldChanged -= HandleFieldChanged;
+        }
+
+        _showUpsertModal = false;
+        _ticketEditedId = null;
+        _editContext = null;
+        _messageStore = null;
+        _originalModel = null;
+        _isSubmitting = false;
+    }
+}

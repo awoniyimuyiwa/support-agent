@@ -4,6 +4,19 @@ using Microsoft.Extensions.Hosting;
 
 var builder = DistributedApplication.CreateBuilder(args);
 
+var fileOptions = builder.Configuration.GetSection("FileStorageOptions");
+var docsContainerName = !string.IsNullOrWhiteSpace(fileOptions["DocumentsContainerName"])
+    ? fileOptions["DocumentsContainerName"]!
+    : throw new InvalidOperationException("AppHost Boot Error: 'FileStorageOptions:DocumentsContainerName' must be specified and cannot be empty or whitespace.");
+
+var aiConfig = builder.Configuration.GetSection("AiOptions");
+var chatModelName = !string.IsNullOrWhiteSpace(aiConfig["ChatModelName"])
+    ? aiConfig["ChatModelName"]!
+    : throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:ChatModelName' must be specified and cannot be empty or whitespace.");
+var embeddingModelName = !string.IsNullOrWhiteSpace(aiConfig["EmbeddingModelName"])
+    ? aiConfig["EmbeddingModelName"]!
+    : throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:EmbeddingModelName' must be specified and cannot be empty or whitespace.");
+
 var isDev = builder.Environment.IsDevelopment();
 
 // Enforces local persistence and port mapping ONLY during local development sessions
@@ -33,6 +46,25 @@ var appConfig = builder.AddAzureAppConfiguration("appConfig")
         .WithEnvironment("Tenant:AnonymousAuthEnabled", "true")
         .WithEnvironment("Authentication:Anonymous:AnonymousUserRole", "Owner");
     });
+
+var storage = builder.AddAzureStorage("Storage")
+    .RunAsEmulator(emulator =>
+    {
+        if (isDev)
+        {
+            emulator.WithDataVolume();
+        }
+    });
+var blobStorage = storage.AddBlobs("blobs");
+var docsContainer = storage.AddBlobContainer(docsContainerName);
+
+var ollama = builder.AddOllama("ollama");
+if (isDev)
+{
+    ollama.WithDataVolume();
+}
+var embeddingModel = ollama.AddModel(embeddingModelName);
+var llmModel = ollama.AddModel(chatModelName);
 
 var cache = builder.AddRedis("redis");
 if (isDev)
@@ -75,15 +107,21 @@ var apiService = builder.AddProject<Projects.Api>("api")
     .WaitFor(keyVault)
     .WithReference(appConfig)
     .WaitFor(appConfig)
-    .WithReference(supportDb)
-    .WaitForCompletion(dbMigrator)
+    .WithReference(blobStorage)
+    .WaitFor(docsContainer)
+    .WithReference(embeddingModel)
+    .WaitFor(embeddingModel)
+    .WithReference(llmModel)
+    .WaitFor(llmModel)
     .WithReference(cache)
     .WaitFor(cache)
+    .WithReference(supportDb)
+    .WaitForCompletion(dbMigrator)
     .WithEnvironment("DataProtectionOptions__KeyIdentifier",
         ReferenceExpression.Create($"{keyVault.GetEndpoint("https")}/keys/data-protection-key"))
     .WithEnvironment("DataProtectionOptions__LocalFallBack", "");
 
-builder.AddProject<Projects.Web>("web")
+var web = builder.AddProject<Projects.Web>("web")
     .WithExternalHttpEndpoints()
     .WithHttpHealthCheck("/health")
     .WithReference(keyVault)
@@ -95,5 +133,8 @@ builder.AddProject<Projects.Web>("web")
     .WithEnvironment("DataProtectionOptions__KeyIdentifier",
         ReferenceExpression.Create($"{keyVault.GetEndpoint("https")}/keys/data-protection-key"))
     .WithEnvironment("DataProtectionOptions__LocalFallBack", "");
+
+apiService.WithEnvironment("WEB_HTTP", web.GetEndpoint("http"))
+    .WithEnvironment("WEB_HTTPS", web.GetEndpoint("https"));
 
 builder.Build().Run();

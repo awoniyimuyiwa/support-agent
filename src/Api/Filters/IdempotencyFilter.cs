@@ -18,7 +18,9 @@ namespace Api.Filters;
 public class IdempotencyFilter(
     IDistributedCache cache,
     IDatabase database,
-    IOptions<IdempotencyOptions> options) : IAsyncActionFilter, IEndpointFilter
+    IOptions<IdempotencyOptions> options,
+    IOptions<FileStorageOptions> fileOptions,
+    TimeProvider timeProvider) : IAsyncActionFilter, IEndpointFilter
 {
     public const string CachePrefix = "idempotency:";
     public const string LockPrefix = "lock:";
@@ -74,7 +76,7 @@ public class IdempotencyFilter(
         var endpoint = httpContext.GetEndpoint();
         var idempotentAttr = endpoint?.Metadata.GetMetadata<IdempotentAttribute>();
         if (idempotentAttr is null) return await next();
-
+       
         var request = httpContext.Request;
         if (!request.Body.CanSeek)
         {
@@ -148,6 +150,21 @@ public class IdempotencyFilter(
         if (!await database.LockTakeAsync(lockKey, lockToken, lockTtl))
             return new ConflictObjectResult(ConflictErrorMessage);
 
+        DistributedCacheEntryOptions? cacheOptions = null;
+        if (endpoint?.Metadata.GetMetadata<CreatesUploadUrlAttribute>() is not null)
+        {
+            // For upload url endpoints, prepare cache options upfront; the cache will naturally expire slightly before the files 
+            // since the url generating logic calculates the file TTL timestamp after this point.
+            var ttlMinutes = idempotentAttr.RecordTTLMinutes > 0
+                ? (double)idempotentAttr.RecordTTLMinutes
+                : (double)fileOptions.Value.UploadUrlTTLMinutes;
+
+            cacheOptions = new DistributedCacheEntryOptions
+            {
+                AbsoluteExpiration = timeProvider.GetUtcNow().AddMinutes(ttlMinutes)
+            };
+        }
+
         try
         {
             var result = await next();
@@ -177,17 +194,23 @@ public class IdempotencyFilter(
                     statusCode.Value,
                     headers);
 
-                var recordTtl = idempotentAttr.RecordTTLMinutes > 0
-                    ? TimeSpan.FromMinutes(idempotentAttr.RecordTTLMinutes)
-                    : TimeSpan.FromMinutes(options.Value.RecordTTLMinutes);
+                // Fall back to standard options only if it wasn't pre-calculated
+                if (cacheOptions is null)
+                {
+                    var ttlMinutes = idempotentAttr.RecordTTLMinutes > 0
+                        ? idempotentAttr.RecordTTLMinutes
+                        : (double)options.Value.RecordTTLMinutes;
+
+                    cacheOptions = new DistributedCacheEntryOptions
+                    {
+                        AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(ttlMinutes)
+                    };
+                }
 
                 await cache.SetStringAsync(
-                    recordKey, 
+                    recordKey,
                     JsonSerializer.Serialize(record),
-                    new DistributedCacheEntryOptions 
-                    { 
-                        AbsoluteExpirationRelativeToNow = recordTtl
-                    }, 
+                    cacheOptions,
                     cancellationToken);
             }
 

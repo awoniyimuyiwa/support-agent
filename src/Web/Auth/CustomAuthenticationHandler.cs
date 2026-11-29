@@ -2,7 +2,7 @@
 using Microsoft.Extensions.Options;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
-using Web.Client;
+using Web.Client.Http;
 
 namespace Web.Auth;
 

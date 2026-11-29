@@ -2,7 +2,6 @@
 using Domain;
 using Domain.Shared;
 using Microsoft.Extensions.DependencyInjection;
-using System.Collections.Immutable;
 using System.Text.Json;
 
 namespace Application.Services;
@@ -15,30 +14,57 @@ class TicketService(
     [FromKeyedServices(Constants.AuditLogJsonSerializationOptionsName)] JsonSerializerOptions auditJsonSerializerOptions)
     : BaseService(auditLogManager, timeProvider, auditJsonSerializerOptions), ITicketService
 {
-    public async Task<ImmutableList<TicketDto>> Sync(
+    public async Task<IReadOnlyCollection<TicketDto>> Sync(
         TicketSyncDto input,
+        long userId,
+        bool isAdmin,
         CancellationToken cancellationToken = default)
     {
+        if (input.Items.Count == 0) { return []; }
+
         var conflicts = new List<TicketDto>();
 
-        var ids = input.Tickets
+        var ids = input.Items
             .Select(x => x.Id)
-            .ToImmutableList();
+            .ToList();
 
-        var tickets = await ticketRepository.GetByIds(
+        var idTicketMap = await ticketRepository.GetByIds(
             ids,
+            includes: [nameof(Ticket.User)],
+            ignoreQueryFilters: true,
             cancellationToken);
 
-        foreach (var ticketDto in input.Tickets)
+        foreach (var ticketDto in input.Items)
         {
-            if (tickets.TryGetValue(ticketDto.Id, out var ticket))
+            if (idTicketMap.TryGetValue(ticketDto.Id, out var ticket))
             {
-                // True client-vs-server collision matching
-                if (ticket.ConcurrencyStamp != ticketDto.ConcurrencyStamp
-                    && input.Behavior != SyncBehavior.ForceClientWins)
+                // Non-admins cannot modify tickets that don't belong them
+                if (!isAdmin && ticket.UserId != userId)
                 {
+                    // Handle edge cases where a user (e.g., a recently demoted admin) attempts to modify 
+                    // an unauthorized ticket. Instead of silently skipping, return the DTO flagged as 
+                    // deleted so the client application knows how to process the sync conflict.
+                    conflicts.Add(new TicketDto(
+                        ticketDto.Id,
+                        ticket.User.ExternalId,
+                        ticketDto.Description,
+                        ticketDto.Priority,
+                        ticketDto.Status,
+                        ticketDto.Title,
+                        ticketDto.CreatedAt,
+                        ticketDto.UpdatedAt,
+                        ticketDto.ConcurrencyStamp, // Same concurrency stamp
+                        IsDeleted: true)); // Mark as deleted
+                    continue;
+                }
+
+                // Non-admins cannot modify a ticket that is no longer Open
+                if (!isAdmin && ticket.Status != TicketStatus.Open)
+                {
+                    // This forces the client to overwrite the local draft
                     conflicts.Add(new TicketDto(
                         ticket.ExternalId,
+                        ticket.User.ExternalId,
                         ticket.Description,
                         ticket.Priority,
                         ticket.Status,
@@ -50,30 +76,50 @@ class TicketService(
                     continue;
                 }
 
-                ticket.Title = ticketDto.Title;
-                ticket.Description = ticketDto.Description;
-                ticket.Priority = ticketDto.Priority;
-                ticket.Status = ticketDto.Status;
-
-                if (input.Behavior == SyncBehavior.ForceClientWins)
+                // True client-vs-server collision matching
+                if (ticket.ConcurrencyStamp != ticketDto.ConcurrencyStamp
+                    && input.Behavior != SyncBehavior.ClientWins)
                 {
-                    ticket.IsDeleted = false;
+                    conflicts.Add(new TicketDto(
+                        ticket.ExternalId,
+                        ticket.User.ExternalId,
+                        ticket.Description,
+                        ticket.Priority,
+                        ticket.Status,
+                        ticket.Title,
+                        ticket.CreatedAt,
+                        ticket.UpdatedAt,
+                        ticket.ConcurrencyStamp,
+                        ticket.IsDeleted));
+                    continue;
                 }
 
-                // No update to concurrency stamp from db
+                ticket.Description = ticketDto.Description;
+                ticket.Title = ticketDto.Title;
+                ticket.IsDeleted = ticketDto.IsDeleted;
+
+                // Only admins can change priority and status
+                if (isAdmin)
+                {
+                    ticket.Priority = ticketDto.Priority;
+                    ticket.Status = ticketDto.Status;
+                }
+
                 ticketRepository.Update(ticket);
             }
             else
             {
                 // Row generated completely offline by field worker
-                var newTicket = new Ticket
+                // Priority and status already sanitized to default values for non admins at the API via model mapping extensions
+                var newTicket = new Ticket(
+                    ticketDto.Id,
+                    ticketDto.Description,
+                    ticketDto.Priority,
+                    ticketDto.Status,
+                    ticketDto.Title,
+                    userId)
                 {
-                    ExternalId = ticketDto.Id,
-                    Title = ticketDto.Title,
-                    Description = ticketDto.Description,
-                    Priority = ticketDto.Priority,
-                    Status = ticketDto.Status
-                    //ClientCreatedAt = ticketDto.CreatedAt // Save the offline time here for UI history logs to display audit or sorting trails to your users like: "Drafted offline on Oct 7 at 9:00 PM, Synchronized to cloud at 9:33 PM."[1.1]
+                    IsDeleted = ticketDto.IsDeleted
                 };
 
                 ticketRepository.Add(newTicket);
