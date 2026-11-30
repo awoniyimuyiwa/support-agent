@@ -22,7 +22,7 @@
 @inject SyncService SyncService
 @inject SyncStateProvider SyncState
 
-@implements IDisposable
+@implements IAsyncDisposable
 
 @if (_isSyncing)
 {
@@ -125,6 +125,14 @@
 </ConflictResolutionModal>
 
 @code {
+    private const string LockName = "app-periodic-sync";
+    // JS Interop function names
+    private const string JsNotifySyncCompleted = "notifySyncCompleted";
+    private const string JsTryRunWithLock = "tryRunWithLock";
+    private const int SyncCooldownBufferSeconds = 15;
+    private const int SyncIntervalMinutes = 10;
+    private const int CooldownMs = (SyncIntervalMinutes * 60 - SyncCooldownBufferSeconds) * 1000;
+
     private DotNetObjectReference<SyncCoordinator>? _objRef;
 
     private PeriodicTimer? _refreshTimer;
@@ -132,6 +140,7 @@
     private CancellationTokenSource? _cts;
 
     private IJSObjectReference? _networkModule;
+    private IJSObjectReference? _syncLockModule;
 
     private bool _isSyncing = false;
 
@@ -161,21 +170,28 @@
 
     private bool _isResolvingConflict;
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
         _isDisposed = true;
         _cts?.Cancel();
         _cts?.Dispose();
         _refreshTimer?.Dispose();
-        _objRef?.Dispose();
 
-        if (_networkModule is not null
-            && OperatingSystem.IsBrowser())
+        if (OperatingSystem.IsBrowser())
         {
-            _ = UnregisterNetworkListenersAsync(_networkModule);
-            _networkModule = null;
+            if (_networkModule is not null)
+            {
+                await UnregisterNetworkListener(_networkModule);
+                _networkModule = null;
+            }
+            if (_syncLockModule is not null)
+            {
+                await _syncLockModule.DisposeAsync();
+                _syncLockModule = null;
+            }
         }
 
+        _objRef?.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -185,267 +201,15 @@
         if (_isDisposed) { return; }
 
         _isOnline = onlineStatus;
-        if (_isOnline && await AuthStateProvider.IsAuthenticated())
+        if (_isOnline
+            && await AuthStateProvider.IsAuthenticated())
         {
-            await Sync();
+            await TriggerLockedSync(0);
         }
     }
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (!firstRender) { return; }
-
-        try
-        {
-            _objRef = DotNetObjectReference.Create(this);
-
-            _networkModule = await JS.InvokeAsync<IJSObjectReference>("import", "./networkListener.js");
-            _isOnline = await _networkModule.InvokeAsync<bool>("registerNetworkListener", _objRef);
-
-            if (_isOnline && await AuthStateProvider.IsAuthenticated())
-            {
-                await Sync();
-            }
-
-            _cts = new CancellationTokenSource();
-            _refreshTimer = new PeriodicTimer(TimeSpan.FromMinutes(10));
-            _ = StartBackgroundSessionRefreshLoop(_cts.Token);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to initialize global sync coordinator.");
-        }
-    }
-
-    private async Task ApplyTicketResolutions(
-        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
-    {
-        if (_isResolvingConflict) return;
-
-        try
-        {
-            _isResolvingConflict = true;
-            _showTicketModal = false;
-
-            var serverRecords = _ticketConflicts
-                .Select(x => x.Server)
-                .ToImmutableList();
-
-            await SyncService.ApplyResolutions<Ticket>(
-                decisions,
-                serverRecords,
-                ctx => ctx.Tickets);
-
-            _ticketConflicts = [];
-        }
-        finally
-        {
-            _isResolvingConflict = false;
-        }
-
-        await Sync();
-    }
-
-    private async Task ApplyDocumentResolutions(
-        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
-    {
-        if (_isResolvingConflict) return;
-
-        try
-        {
-            _isResolvingConflict = true;
-            _showDocumentModal = false;
-
-            var serverRecords = _documentConflicts
-                .Select(x => x.Server)
-                .ToList();
-
-            await SyncService.ApplyResolutions<Document>(
-                decisions,
-                serverRecords,
-                ctx => ctx.Documents);
-
-            _documentConflicts = [];
-        }
-        finally
-        {
-            _isResolvingConflict = false;
-        }
-
-        await Sync();
-    }
-
-    private async Task ApplyDocumentCategoryResolutions(
-        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
-    {
-        if (_isResolvingConflict) return;
-
-        try
-        {
-            _isResolvingConflict = true;
-            _showDocumentCategoryModal = false;
-
-            var serverRecords = _documentCategoryConflicts
-                .Select(x => x.Server)
-                .ToList();
-
-            await SyncService.ApplyResolutions<DocumentCategory>(
-                decisions,
-                serverRecords,
-                ctx => ctx.DocumentCategories);
-
-            _documentCategoryConflicts = [];
-        }
-        finally
-        {
-            _isResolvingConflict = false;
-        }
-
-        await Sync();
-    }
-
-    private async Task ApplyDocumentVersionResolutions(
-        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
-    {
-        if (_isResolvingConflict) return;
-
-        try
-        {
-            _isResolvingConflict = true;
-            _showDocumentVersionModal = false;
-
-            var serverRecords = _documentVersionConflicts
-                .Select(x => x.Server)
-                .ToList();
-
-            await SyncService.ApplyResolutions<DocumentVersion>(
-                decisions,
-                serverRecords,
-                ctx => ctx.DocumentVersions);
-
-            _documentVersionConflicts = [];
-        }
-        finally
-        {
-            _isResolvingConflict = false;
-        }
-
-        await Sync();
-    }
-
-    private void CancelDocuments() => _showDocumentModal = false;
-
-    private void CancelDocumentCategories() => _showDocumentCategoryModal = false;
-
-    private void CancelDocumentVersions() => _showDocumentVersionModal = false;
-
-    private void CancelTickets() => _showTicketModal = false;
-
-    private async Task HandleManualRefresh()
-    {
-        if (_isRefreshing
-            || _isSyncing
-            || _isResolvingConflict
-            || !_isOnline
-            || _isDisposed) { return; }
-
-        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-        if (!authState.User.IsAuthenticated)
-        {
-            return;
-        }
-
-        var token = _cts?.Token ?? default;
-        var refreshSucceeded = false;
-
-        try
-        {
-            _isRefreshing = true;
-            StateHasChanged();
-
-            await SyncService.FetchTicketDeltas(token);
-            if (authState.User.IsAdmin)
-            {
-                await SyncService.FetchDocumentCategoryDeltas(token);
-                await SyncService.FetchDocumentDeltas(token);
-                await SyncService.FetchDocumentVersionDeltas(token);
-            }
-
-            _showRaceConditionAlert = false;
-            refreshSucceeded = true;
-
-            await SyncState.NotifyCompleted();
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "{Message}", ex.Message);
-        }
-        finally
-        {
-            _isRefreshing = false;
-            StateHasChanged();
-        }
-
-        if (refreshSucceeded)
-        {
-            await Sync();
-        }
-    }
-
-    private async Task StartBackgroundSessionRefreshLoop(CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (await _refreshTimer!.WaitForNextTickAsync(cancellationToken))
-            {
-                if (_isDisposed) { break; }
-                if (!_isOnline) { continue; }
-
-                // If the user isn't logged in, skip the network call entirely
-                if (!await AuthStateProvider.IsAuthenticated())
-                {
-                    Logger.LogDebug("User is anonymous. Skipping background keepalive sync.");
-                    continue;
-                }
-
-                try
-                {
-                    var response = await ApiClient.GetUserInfoResponse(cancellationToken);
-
-                    // Handle expected statuses gracefully as logical paths, not crashes
-                    if (response.StatusCode == HttpStatusCode.Unauthorized)
-                    {
-                        Logger.LogInformation("Session expired. Forcing re-authentication.");
-
-                        // Clear local application states here if needed (e.g. SQLite flags)
-
-                        // Force a hard browser load to clear the .NET 10 in-memory auth state
-                        Nav.NavigateTo("/login", forceLoad: true);
-                        break;
-                    }
-                    else if (response.IsSuccessStatusCode)
-                    {
-                        Logger.LogInformation("Authentication cookie session successfully extended.");
-                        await Sync();
-                    }
-                    else
-                    {
-                        Logger.LogWarning("Unexpected keepalive response: {StatusCode}", response.StatusCode);
-                    }
-                }
-                catch (HttpRequestException ex)
-                {
-                    Logger.LogError(ex, "{Message}", ex.Message);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Clean teardown when app token cancel routine executes smoothly on component dispose
-        }
-    }
-
-    private async Task Sync()
+    [JSInvokable]
+    public async Task Sync()
     {
         if (_isSyncing
             || _isRefreshing
@@ -459,7 +223,10 @@
             || _showDocumentVersionModal) return;
 
         var authState = await AuthStateProvider.GetAuthenticationStateAsync();
-        if (!authState.User.IsAuthenticated)
+        // Re-verify state after awaiting auth, as disposal or another sync could have started while yielded
+        if (!authState.User.IsAuthenticated 
+            || _isDisposed 
+            || _isSyncing)
         {
             return;
         }
@@ -480,7 +247,7 @@
                     .AsNoTracking()
                     .OrderBy(s => s.CreatedAt)
                     .ToListAsync(token);
-            } 
+            }
             if (interruptedBatches.Count > 0)
             {
                 foreach (var batch in interruptedBatches)
@@ -491,7 +258,7 @@
 
                 await SyncState.NotifyCompleted();
             }
-          
+
             bool hasMoreData = true;
             // Keep execution sweeping through database pages until no records remain pending
             while (hasMoreData && _isOnline && !_isDisposed)
@@ -530,6 +297,10 @@
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+            // Normal cancellation on disposal
+        }
         catch (HttpRequestException ex)
         {
             if (ex.StatusCode == HttpStatusCode.Conflict)
@@ -549,32 +320,230 @@
         finally
         {
             _isSyncing = false;
-            StateHasChanged();
+            if (!_isDisposed)
+            {
+                StateHasChanged();
+            }
         }
     }
 
-    private async Task<bool> RunSync(CancellationToken cancellationToken)
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        return await SyncTickets(batchId: null, cancellationToken);
+        if (!firstRender || _isDisposed) { return; }
+
+        try
+        {
+            _objRef = DotNetObjectReference.Create(this);
+
+            _networkModule = await JS.InvokeAsync<IJSObjectReference>("import", "/js/network-listener.js");
+            if (_isDisposed) { return; }
+            _isOnline = await _networkModule.InvokeAsync<bool>("registerNetworkListener", _objRef);
+            if (_isDisposed) { return; }
+
+            _syncLockModule = await JS.InvokeAsync<IJSObjectReference>("import", "/js/sync-lock.js");
+            if (_isDisposed) { return; }
+
+            if (_isOnline && await AuthStateProvider.IsAuthenticated())
+            {
+                await TriggerLockedSync();
+            }
+
+            if (_isDisposed) { return; }
+
+            _cts = new CancellationTokenSource();
+            _refreshTimer = new PeriodicTimer(TimeSpan.FromMinutes(SyncIntervalMinutes));
+            _ = StartBackgroundSessionRefreshLoop(_cts.Token);
+        }
+        catch (Exception ex) when (!_isDisposed)
+        {
+            Logger.LogError(ex, "Failed to initialize global sync coordinator.");
+        }
     }
 
-    private async Task<bool> RunAllSync(CancellationToken cancellationToken)
+    private async Task ApplyTicketResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
     {
-        var hasMoreData = false;
+        if (_isResolvingConflict) return;
 
-        hasMoreData |= await SyncDocumentCategories(batchId: null, cancellationToken);
-        if (_showDocumentCategoryModal) return true;
+        try
+        {
+            _isResolvingConflict = true;
+            _showTicketModal = false;
 
-        hasMoreData |= await SyncDocuments(batchId: null, cancellationToken);
-        if (_showDocumentModal) return true;
+            var serverRecords = _ticketConflicts
+                .Select(x => x.Server)
+                .ToImmutableList();
 
-        hasMoreData |= await SyncService.UploadDocumentVersionFiles(batchId: null, cancellationToken);
-        hasMoreData |= await SyncService.CreateDocumentVersions(batchId: null, cancellationToken);
+            await SyncService.ApplyResolutions<Ticket>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Tickets);
 
-        hasMoreData |= await SyncDocumentVersions(batchId: null, cancellationToken);
-        if (_showDocumentVersionModal) return true;
+            _ticketConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
 
-        return hasMoreData;
+        await TriggerLockedSync(0);
+    }
+
+    private async Task ApplyDocumentResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
+    {
+        if (_isResolvingConflict) return;
+
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentModal = false;
+
+            var serverRecords = _documentConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<Document>(
+                decisions,
+                serverRecords,
+                ctx => ctx.Documents);
+
+            _documentConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
+        await TriggerLockedSync(0);
+    }
+
+    private async Task ApplyDocumentCategoryResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
+    {
+        if (_isResolvingConflict) return;
+
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentCategoryModal = false;
+
+            var serverRecords = _documentCategoryConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentCategory>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentCategories);
+
+            _documentCategoryConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
+        await TriggerLockedSync(0);
+    }
+
+    private async Task ApplyDocumentVersionResolutions(
+        IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, ResolutionChoice>> decisions)
+    {
+        if (_isResolvingConflict) return;
+
+        try
+        {
+            _isResolvingConflict = true;
+            _showDocumentVersionModal = false;
+
+            var serverRecords = _documentVersionConflicts
+                .Select(x => x.Server)
+                .ToList();
+
+            await SyncService.ApplyResolutions<DocumentVersion>(
+                decisions,
+                serverRecords,
+                ctx => ctx.DocumentVersions);
+
+            _documentVersionConflicts = [];
+        }
+        finally
+        {
+            _isResolvingConflict = false;
+        }
+
+        await TriggerLockedSync(0);
+    }
+
+    private void CancelDocuments() => _showDocumentModal = false;
+
+    private void CancelDocumentCategories() => _showDocumentCategoryModal = false;
+
+    private void CancelDocumentVersions() => _showDocumentVersionModal = false;
+
+    private void CancelTickets() => _showTicketModal = false;
+
+    private async Task HandleManualRefresh()
+    {
+        if (_isRefreshing
+            || _isSyncing
+            || _isResolvingConflict
+            || !_isOnline
+            || _isDisposed) { return; }
+
+        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
+
+        // Re-verify state after awaiting auth, as disposal or another refresh could have started while yielded
+        if (!authState.User.IsAuthenticated
+            || _isDisposed
+            || _isRefreshing)
+        {
+            return;
+        }
+
+        var token = _cts?.Token ?? default;
+        var refreshSucceeded = false;
+
+        try
+        {
+            _isRefreshing = true;
+            StateHasChanged();
+
+            await SyncService.FetchTicketDeltas(token);
+            if (authState.User.IsAdmin)
+            {
+                await SyncService.FetchDocumentCategoryDeltas(token);
+                await SyncService.FetchDocumentDeltas(token);
+                await SyncService.FetchDocumentVersionDeltas(token);
+            }
+
+            _showRaceConditionAlert = false;
+            refreshSucceeded = true;
+
+            await SyncState.NotifyCompleted();
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on component disposal; safe to ignore
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "{Message}", ex.Message);
+        }
+        finally
+        {
+            _isRefreshing = false;
+            if (!_isDisposed)
+            {
+                StateHasChanged();
+            }
+        }
+
+        if (refreshSucceeded && !_isDisposed)
+        {
+            await TriggerLockedSync(0);
+        }
     }
 
     private async Task ResumeBatch(SyncBatch batch, CancellationToken cancellationToken)
@@ -660,6 +629,87 @@
         }
     }
 
+    private async Task StartBackgroundSessionRefreshLoop(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await _refreshTimer!.WaitForNextTickAsync(cancellationToken))
+            {
+                if (_isDisposed) { break; }
+                if (!_isOnline) { continue; }
+
+                try
+                {
+                    // If the user isn't logged in, skip the network call entirely
+                    if (!await AuthStateProvider.IsAuthenticated())
+                    {
+                        Logger.LogDebug("User is anonymous. Skipping background keepalive sync.");
+                        continue;
+                    }
+
+                    var response = await ApiClient.GetUserInfoResponse(cancellationToken);
+                    if (_isDisposed) { break; }
+
+                    // Handle expected statuses gracefully as logical paths, not crashes
+                    if (response.StatusCode == HttpStatusCode.Unauthorized)
+                    {
+                        Logger.LogInformation("Session expired. Forcing re-authentication.");
+
+                        // Force a hard browser load to clear the in-memory auth state
+                        Nav.NavigateTo("/login", forceLoad: true);
+                        break;
+                    }
+                    else if (response.IsSuccessStatusCode)
+                    {
+                        Logger.LogInformation("Authentication cookie session successfully extended.");
+                        await TriggerLockedSync();
+                    }
+                    else
+                    {
+                        Logger.LogWarning("Unexpected keepalive response: {StatusCode}", response.StatusCode);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Let the outer catch exit the loop cleanly
+                    throw;
+                }
+                catch (Exception ex) when (!_isDisposed)
+                {
+                    Logger.LogError(ex, "{Message}", ex.Message);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean teardown when app token cancel routine executes smoothly on component dispose
+        }
+    }
+
+    private async Task<bool> RunSync(CancellationToken cancellationToken)
+    {
+        return await SyncTickets(batchId: null, cancellationToken);
+    }
+
+    private async Task<bool> RunAllSync(CancellationToken cancellationToken)
+    {
+        var hasMoreData = false;
+
+        hasMoreData |= await SyncDocumentCategories(batchId: null, cancellationToken);
+        if (_showDocumentCategoryModal) return true;
+
+        hasMoreData |= await SyncDocuments(batchId: null, cancellationToken);
+        if (_showDocumentModal) return true;
+
+        hasMoreData |= await SyncService.UploadDocumentVersionFiles(batchId: null, cancellationToken);
+        hasMoreData |= await SyncService.CreateDocumentVersions(batchId: null, cancellationToken);
+
+        hasMoreData |= await SyncDocumentVersions(batchId: null, cancellationToken);
+        if (_showDocumentVersionModal) return true;
+
+        return hasMoreData;
+    }
+
     private async Task<bool> SyncTickets(Guid? batchId, CancellationToken cancellationToken)
     {
         var (conflicts, hasMore) = await SyncService.SyncTickets(batchId, cancellationToken);
@@ -716,13 +766,51 @@
         return hasMore;
     }
 
+    /// <summary>
+    /// SqliteWasmHelper isolates each tab's SQLite file in per-tab WASM memory (MEMFS)
+    /// and only restores from Browser Cache Storage on initial tab load. Cross-tab locking
+    /// prevents duplicate server syncs, while tabs pick up fresh local DB snapshots on reload.
+    /// Broadcasting live cross-tab UI refreshes via the BroadcastChannel API on every local write
+    /// or sync was intentionally omitted because other open tabs cannot read updated SQLite data
+    /// without a manual reload.
+    /// </summary>
+    private async Task TriggerLockedSync(int cooldownMs = CooldownMs)
+    {
+        if (_isDisposed 
+            || _syncLockModule is null 
+            || _objRef is null)
+        {
+            return;
+        }
 
-    private async Task UnregisterNetworkListenersAsync(IJSObjectReference module)
+        var token = _cts?.Token ?? default;
+
+        try
+        {
+            await _syncLockModule.InvokeAsync<bool>(
+                JsTryRunWithLock,
+                token,
+                LockName,
+                cooldownMs,
+                _objRef,
+                nameof(Sync));
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or JSDisconnectedException or ObjectDisposedException)
+        {
+            // Safe to ignore when tab closes or component disposes mid-call
+        }
+    }
+
+    private async Task UnregisterNetworkListener(IJSObjectReference module)
     {
         try
         {
             await module.InvokeVoidAsync("unregisterNetworkListener");
             await module.DisposeAsync();
+        }
+        catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or ObjectDisposedException)
+        {
+            // Expected when the browser tab closes or refreshes; safe to ignore
         }
         catch (Exception ex)
         {

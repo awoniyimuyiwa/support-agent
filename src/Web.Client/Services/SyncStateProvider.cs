@@ -10,7 +10,7 @@ public class SyncStateProvider
         if (OnSyncCompleted is null) return;
 
         // Cleanly invoke and await all attached async page handlers sequentially
-        foreach (Func<Task> handler in OnSyncCompleted.GetInvocationList())
+        foreach (Func<Task> handler in OnSyncCompleted.GetInvocationList().Cast<Func<Task>>())
         {
             await handler();
         }

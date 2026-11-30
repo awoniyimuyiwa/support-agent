@@ -160,7 +160,7 @@
                     </p>
 
                     <div class="mt-4 pt-2">
-                        <button @onclick="HandleDatabasePurge"
+                        <button @onclick="PurgeCachedFiles"
                                 disabled="@(_cachedFileCount == 0)"
                                 type="button"
                                 class="btn @(_cachedFileCount == 0 ? "btn-outline-secondary" : "btn-outline-danger") btn-sm w-100 fw-semibold d-flex align-items-center justify-content-center gap-2">
@@ -242,18 +242,29 @@
             .CountAsync(s => s.Bytes.Length >= 1);
     }
 
-    private async Task HandleDatabasePurge()
+    private async Task PurgeCachedFiles()
     {
         using var context = await DbFactory.CreateDbContextAsync();
 
-        // Only clear cached bytes for uploaded files
-        var syncedFileIds = context.DocumentVersions
+        // Query only the IDs so heavy byte arrays aren't loaded into C# memory
+        var fileIdsToPurge = await context.DocumentVersions
             .Where(v => v.SyncStatus == SyncStatus.Synced && v.StoredFileId != null)
-            .Select(v => v.StoredFileId!.Value);
+            .Join(context.StoredFiles, v => v.StoredFileId, s => s.Id, (v, s) => s)
+            .Where(s => s.Bytes.Length >= 1)
+            .Select(s => s.Id)
+            .ToListAsync();
 
-        await context.StoredFiles
-            .Where(s => syncedFileIds.Contains(s.Id) && s.Bytes.Length >= 1)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.Bytes, Array.Empty<byte>()));
+        if (fileIdsToPurge.Count > 0)
+        {
+            foreach (var id in fileIdsToPurge)
+            {
+                var stub = new StoredFile { Id = id, Bytes = Array.Empty<byte>() };
+                context.StoredFiles.Attach(stub);
+                context.Entry(stub).Property(s => s.Bytes).IsModified = true;
+            }
+
+            await context.SaveChangesAsync();
+        }
 
         await LoadStats();
     }
