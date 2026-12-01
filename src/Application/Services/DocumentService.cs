@@ -187,9 +187,27 @@ class DocumentService(
             ignoreQueryFilters: true,
             cancellationToken);
 
+        var internalIds = idVersionMap.Values
+            .Where(v => v.IsDeleted)
+            .Select(v => v.Id) 
+            .ToList();
+
+        // Only query chunks for versions that are currently soft-deleted (fast & zero-overhead when none are deleted)
+        var validVersionIdsWithChunks = internalIds.Count > 0
+            ? await versionRepository.GetVersionIdsWithChunks(internalIds, cancellationToken)
+            : [];
+
         foreach (var dto in input.Items)
         {
             if (!idVersionMap.TryGetValue(dto.Id, out var version))
+            {
+                continue;
+            }
+
+            // Never allow restoring a soft-deleted version that failed validation/ingestion (has no chunks and its blob was purged)
+            if (version.IsDeleted 
+                && !dto.IsDeleted
+                && !validVersionIdsWithChunks.Contains(version.Id))
             {
                 continue;
             }

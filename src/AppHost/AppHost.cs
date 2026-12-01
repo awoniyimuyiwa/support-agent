@@ -1,5 +1,6 @@
 using Azure.Security.KeyVault.Keys;
 using AzureKeyVaultEmulator.Aspire.Hosting;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 
 var builder = DistributedApplication.CreateBuilder(args);
@@ -10,12 +11,23 @@ var docsContainerName = !string.IsNullOrWhiteSpace(fileOptions["DocumentsContain
     : throw new InvalidOperationException("AppHost Boot Error: 'FileStorageOptions:DocumentsContainerName' must be specified and cannot be empty or whitespace.");
 
 var aiConfig = builder.Configuration.GetSection("AiOptions");
+
 var chatModelName = !string.IsNullOrWhiteSpace(aiConfig["ChatModelName"])
     ? aiConfig["ChatModelName"]!
     : throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:ChatModelName' must be specified and cannot be empty or whitespace.");
+
 var embeddingModelName = !string.IsNullOrWhiteSpace(aiConfig["EmbeddingModelName"])
-    ? aiConfig["EmbeddingModelName"]!
+    ? aiConfig["EmbeddingModelName"]! 
     : throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:EmbeddingModelName' must be specified and cannot be empty or whitespace.");
+
+var maxInputTokens = builder.Configuration.GetValue<int?>("AiOptions:MaxInputTokens")
+    ?? throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:MaxInputTokens' must be specified and cannot be empty or whitespace.");
+
+var maxOutputTokens = builder.Configuration.GetValue<int?>("AiOptions:MaxOutputTokens")
+    ?? throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:MaxOutputTokens' must be specified and cannot be empty or whitespace.");
+
+var contextBuffer = builder.Configuration.GetValue<int?>("AiOptions:ContextBufferTokens")
+    ?? throw new InvalidOperationException("AppHost Boot Error: 'AiOptions:ContextBufferTokens' must be specified and cannot be empty or whitespace.");
 
 var isDev = builder.Environment.IsDevelopment();
 
@@ -58,13 +70,20 @@ var storage = builder.AddAzureStorage("Storage")
 var blobStorage = storage.AddBlobs("blobs");
 var docsContainer = storage.AddBlobContainer(docsContainerName);
 
-var ollama = builder.AddOllama("ollama");
+var contextLength = (maxInputTokens + maxOutputTokens + contextBuffer).ToString();
+var ollama = builder.AddOllama("ollama")
+    .WithEnvironment("OLLAMA_CONTEXT_LENGTH", contextLength);
 if (isDev)
 {
     ollama.WithDataVolume();
 }
 var embeddingModel = ollama.AddModel(embeddingModelName);
 var llmModel = ollama.AddModel(chatModelName);
+
+var visionModelName = aiConfig["VisionModelName"];
+IResourceBuilder<OllamaModelResource>? visionModel = !string.IsNullOrWhiteSpace(visionModelName)
+    ? ollama.AddModel(visionModelName)
+    : null;
 
 var cache = builder.AddRedis("redis");
 if (isDev)
@@ -120,6 +139,13 @@ var apiService = builder.AddProject<Projects.Api>("api")
     .WithEnvironment("DataProtectionOptions__KeyIdentifier",
         ReferenceExpression.Create($"{keyVault.GetEndpoint("https")}/keys/data-protection-key"))
     .WithEnvironment("DataProtectionOptions__LocalFallBack", "");
+
+if (visionModel is not null)
+{
+    apiService
+        .WithReference(visionModel)
+        .WaitFor(visionModel);
+}
 
 var web = builder.AddProject<Projects.Web>("web")
     .WithExternalHttpEndpoints()

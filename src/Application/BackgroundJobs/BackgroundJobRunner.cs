@@ -62,17 +62,13 @@ public class BackgroundJobRunner(
             await unitOfWork.SaveChanges(cancellationToken);
 
             var handler = scope.ServiceProvider.GetRequiredKeyedService<IBackgroundJobHandler>(backgroundJob.Type);
-            
-            await unitOfWork.BeginTransaction(cancellationToken);
-
             await handler!.Handle(
                 backgroundJob.ExternalId,
                 backgroundJob.Payload,
                 cancellationToken);
 
             backgroundJobRepository.Remove(backgroundJob);
-
-            await unitOfWork.CommitTransaction(cancellationToken);
+            await unitOfWork.SaveChanges(cancellationToken);
         }
         catch (Exception exception)
         {

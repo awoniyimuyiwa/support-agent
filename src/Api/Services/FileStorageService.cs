@@ -19,6 +19,22 @@ public class FileStorageService(
     readonly static FileExtensionContentTypeProvider _contentTypeProvider = new();
     readonly FileStorageOptions _fileStorageOptions = fileStorageOptions.Value;
 
+    public Task DeleteDocument(
+        FileDto file,
+        CancellationToken cancellationToken = default) =>
+        Delete(file, _fileStorageOptions.DocumentsContainerName, cancellationToken);
+
+    public async Task Delete(
+        FileDto file,
+        string containerName,
+        CancellationToken cancellationToken = default)
+    {
+        var containerClient = blobServiceClient.GetBlobContainerClient(containerName);
+        var blobClient = containerClient.GetBlobClient(GetBlobName(file));
+
+        await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
+    }
+
     public string GenerateDownloadUrl(
          FileDto file,
          string containerName,
@@ -93,24 +109,23 @@ public class FileStorageService(
         return urlMap;
     }
 
-    public async Task<bool> Validate(
+    public async Task<byte[]?> ValidateAndDownloadDocument(
         FileDto file,
         string expectedContentHash,
-        string containerName,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(expectedContentHash) ||
             !Contracts.Constants.AllowedFileTypes.Contains(file.Type, StringComparer.OrdinalIgnoreCase))
         {
-            return false;
+            return null;
         }
 
-        var containerClient = blobServiceClient.GetBlobContainerClient(containerName);
+        var containerClient = blobServiceClient.GetBlobContainerClient(_fileStorageOptions.DocumentsContainerName);
         var blobClient = containerClient.GetBlobClient(GetBlobName(file));
 
         if (!await blobClient.ExistsAsync(cancellationToken))
         {
-            return false;
+            return null;
         }
 
         BlobProperties properties = await blobClient.GetPropertiesAsync(cancellationToken: cancellationToken);
@@ -118,37 +133,28 @@ public class FileStorageService(
 
         if (properties.ContentLength > maxBytesAllowed)
         {
-            await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
-            return false;
+            return null;
         }
 
-        const int sampleSize = 16;
+        using var memoryStream = new MemoryStream((int)properties.ContentLength);
+        await blobClient.DownloadToAsync(memoryStream, cancellationToken);
 
-        await using var stream = await blobClient.OpenReadAsync(
-            new BlobOpenReadOptions(allowModifications: false),
-            cancellationToken);
+        byte[] fileBytes = memoryStream.ToArray();
 
-        byte[] buffer = new byte[sampleSize];
-        int bytesRead = await stream.ReadAsync(buffer, cancellationToken);
-
-        if (bytesRead < 5 || !IsValidFileContent(buffer, bytesRead, file.Type))
+        if (fileBytes.Length < 5 || !IsValidFileContent(fileBytes, Math.Min(16, fileBytes.Length), file.Type))
         {
-            await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
-            return false;
+            return null;
         }
 
-        stream.Position = 0;
-
-        var hashBytes = await SHA256.HashDataAsync(stream, cancellationToken);
+        var hashBytes = SHA256.HashData(fileBytes);
         var actualContentHash = Convert.ToHexStringLower(hashBytes);
 
         if (!string.Equals(actualContentHash, expectedContentHash.Trim(), StringComparison.OrdinalIgnoreCase))
         {
-            await blobClient.DeleteIfExistsAsync(cancellationToken: cancellationToken);
-            return false;
+            return null;
         }
 
-        return true;
+        return fileBytes;
     }
 
     private static string GetBlobName(FileDto file) =>

@@ -1,15 +1,29 @@
 ﻿using Domain.Shared;
+using System.Linq.Expressions;
 
 namespace Domain;
 
 public interface IDocumentVersionRepository : IRepository<DocumentVersion>
 {
+    Task<DocumentVersionDto?> Get(
+        Expression<Func<DocumentVersion, bool>> expression,
+        bool ignoreQueryFilters = false,
+        CancellationToken cancellationToken = default);
+
     Task<HashSet<string>> GetExistingContentHashes(
         IReadOnlyCollection<string> contentHashes, 
         CancellationToken cancellationToken = default);
 
     Task<HashSet<Guid>> GetExistingFileIds(
         IReadOnlyCollection<Guid> fileIds,
+        CancellationToken cancellationToken = default);
+
+    Task<HashSet<long>> GetVersionIdsWithChunks(
+        IReadOnlyCollection<long> versionIds,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> HasChunks(
+        long id,
         CancellationToken cancellationToken = default);
 
     Task<PaginatedList<DocumentVersionDto>> Paginate(

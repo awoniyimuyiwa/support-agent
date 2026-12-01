@@ -10,6 +10,7 @@ public interface IRepository<T> where T : Entity
         Expression<Func<T, bool>> expression,
         bool forUpdate = false,
         string[]? includes = null,
+        bool ignoreQueryFilters = false,
         CancellationToken cancellationToken = default);
 
     Task<IReadOnlyCollection<T>> GetAll(

@@ -54,8 +54,16 @@ public class DocumentChunk
     ///    while the backfill process runs.
     ///    
     /// 3. BACKGROUND BACKFILL:
-    ///    Run a background worker to query historical rows where `embedding_new IS NULL`,
-    ///    generate the new embedding using the new model, and update those rows in batches.
+    ///    Run a background worker to query historical rows where `embedding_new IS NULL`,
+    ///    generate the new embedding using the new model, and update those rows in batches.
+    ///
+    ///    NOTE ON REUSING EXISTING CHUNKS:
+    ///    `Content` and `Index` store model-agnostic Markdown, so `ContentNew` and `IndexNew` are not needed.
+    ///    When migrating to another embedding model that supports at least 512 tokens, only `embedding_new`
+    ///    needs to be generated directly from existing `Content`—there is no need to re-download blobs or
+    ///    re-parse source files. Re-run full document ingestion into a new <see cref="DocumentVersion"/> only
+    ///    if switching to a smaller-context embedding model (e.g., 256 tokens) or updating the Markdown parser,
+    ///    vision model, or chunking logic.
     ///
     /// 4. CONCURRENT INDEXING (MUST BE SEPARATE):
     ///    Once the backfill is complete (verified via `COUNT(*) WHERE embedding_new IS NULL` equals 0),
@@ -78,7 +86,7 @@ public class DocumentChunk
     ///      <code>
     ///      protected override void OnModelCreating(ModelBuilder modelBuilder)
     ///      {
-    ///          modelBuilder.Entity<DocumentVector>()
+    ///          modelBuilder.Entity&lt;DocumentChunk&gt;
     ///              .HasIndex(d => d.EmbeddingNew)
     ///              .HasMethod("hnsw") // pgvector HNSW method
     ///              .HasOperators("vector_cosine_ops");

@@ -261,7 +261,6 @@ builder.Services.AddStackExchangeRedisCache(_ => { });
 // Let Aspire initialize the core telemetry, metrics, and connection pools natively.
 builder.AddAzureBlobServiceClient("blobs");
 
-
 builder.Services.AddSingleton(sp =>
 {
     return new GovernanceKernel(new GovernanceOptions
@@ -276,47 +275,75 @@ builder.Services.AddSingleton(sp =>
     });
 });
 
-// Let Aspire initialize the core telemetry, metrics, and connection pools natively.
-builder.AddOllamaApiClient("ollama");
-
 var aiOptions = builder.Configuration.GetSection(AiOptions.SectionName).Get<AiOptions>()
     ?? throw new InvalidOperationException("Critical Configuration Section 'AiOptions' is missing.");
 
-builder.Services.AddEmbeddingGenerator(sp => {
-    var client = sp.GetRequiredService<OllamaApiClient>();
-    client.SelectedModel = aiOptions.EmbeddingModelName;
-    return client;
-});
+// Register isolated keyed Ollama clients and let Aspire initialize the core telemetry, metrics, and connection pools natively.
+builder.AddKeyedOllamaApiClient(aiOptions.ChatModelName);
+builder.AddKeyedOllamaApiClient(aiOptions.EmbeddingModelName);
+if (!string.IsNullOrWhiteSpace(aiOptions.VisionModelName))
+{
+    builder.AddKeyedOllamaApiClient(aiOptions.VisionModelName);
+}
 
-builder.Services.AddChatClient(sp => {
-    var coreClient = sp.GetRequiredService<OllamaApiClient>();
-    coreClient.SelectedModel = aiOptions.ChatModelName;
-   
-    IChatClient chatClient = coreClient;
+// Embedding Generator
+builder.Services.AddEmbeddingGenerator(sp =>
+    sp.GetRequiredKeyedService<OllamaApiClient>(aiOptions.EmbeddingModelName));
+
+// Guarded ChatClient for Support Agent
+builder.Services.AddChatClient(sp =>
+{
+    IChatClient chatClient = sp.GetRequiredKeyedService<OllamaApiClient>(aiOptions.ChatModelName);
 
     chatClient = chatClient    
-    .AsBuilder()   
-    .UseLogging()   
-    .Use(inner => new CustomDelegatingChatClient(    
+    .AsBuilder()
+    .ConfigureOptions(options =>
+    {
+        // Ensure default generation limits and Ollama's runtime context window (num_ctx) are set.
+        // Without num_ctx, Ollama defaults to 2048/4096 tokens and silently truncates system prompts or RAG chunks;
+        // ContextWindowTokens combines input, output, and configured buffer headroom for tool schemas and formatting overhead.
+        options.MaxOutputTokens ??= aiOptions.MaxOutputTokens;
+        options.AdditionalProperties ??= [];
+        options.AdditionalProperties["num_ctx"] = aiOptions.ContextWindowTokens;
+    })
+    .UseLogging()    
+    .Use(inner => new CustomDelegatingChatClient(
         inner,    
         sp.GetRequiredService<GovernanceKernel>()))    
     .Build();
 
-    // This ensures AgentGuard acts as the outermost shield. It cleans incoming 
-    // prompts (PII & injection screening) BEFORE your middleware does access checks!
-    return chatClient
-    .UseAgentGuard(new GuardrailPolicyBuilder()    
-    .NormalizeInput()    
-    .BlockPromptInjection()    
-    .LimitInputTokens(aiOptions.MaxSafeInputTokens)
-    .LimitOutputTokens(aiOptions.MaxOutputTokens)
-    .RedactPii()    
-    .Build());
+    return chatClient.UseAgentGuard(new GuardrailPolicyBuilder()
+        .NormalizeInput()
+        .BlockPromptInjection()
+        .LimitInputTokens(aiOptions.MaxInputTokens)
+        .LimitOutputTokens(aiOptions.MaxOutputTokens)
+        .RedactPii()
+        .Build());
 });
 
+// Register Unguarded Keyed ChatClient for Vision/Document Ingestion (if enabled)
+if (!string.IsNullOrWhiteSpace(aiOptions.VisionModelName))
+{
+    builder.Services.AddKeyedChatClient(Constants.VisionChatClientName, sp =>
+    {
+        IChatClient visionClient = sp.GetRequiredKeyedService<OllamaApiClient>(aiOptions.VisionModelName);
+        return visionClient
+        .AsBuilder()
+        .UseLogging()
+        .Build();
+    });
+}
 
+// Ingestion services
+builder.Services.AddSingleton<IEmbeddingService, EmbeddingService>();
+builder.Services.AddSingleton<IImageDescriber, ImageDescriber>();
+builder.Services.AddSingleton<IDocumentMarkdownConverter, DocumentMarkdownConverter>();
+builder.Services.AddSingleton<IMarkdownChunker, MarkdownChunker>();
+
+// Tools
 builder.Services.AddScoped<TicketResolutionTools>();
 
+// Agents
 builder.Services.AddTransient<SupportAgent>();
 
 builder.AddEntityFrameworkServices();

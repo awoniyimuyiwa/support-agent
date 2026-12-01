@@ -131,11 +131,13 @@ public class DocumentVersionsController(
     /// <response code="401">Returned when the user is not authenticated.</response>
     /// <response code="403">Returned when the user is not authorized to access this resource.</response>
     /// <response code="404">Returned when no active document version exists with the specified identifier.</response>
+    /// <response code="423">Returned when the document version is still being validated.</response>
     [HttpGet("{id:guid}/download-url")]
     [ProducesResponseType(typeof(DownloadUrlResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status423Locked)]
     public async Task<ActionResult<DownloadUrlResponse>> GetDownloadUrl(
         Guid id,
         [FromQuery] bool inline = false)
@@ -147,6 +149,18 @@ public class DocumentVersionsController(
         if (version is null || version.IsDeleted)
         {
             return NotFound();
+        }
+
+        // Check if background validation and ingestion have completed without loading heavy Vector arrays
+        var isProcessed = await versionRepository.HasChunks(
+            version.Id,
+            HttpContext.RequestAborted);
+        if (!isProcessed)
+        {
+            return Problem(
+                title: "File Validation in Progress",
+                detail: "This file is still being verified and will be ready shortly.",
+                statusCode: StatusCodes.Status423Locked);
         }
 
         string? friendlyFileName = null;

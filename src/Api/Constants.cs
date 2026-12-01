@@ -12,11 +12,12 @@ public class Constants
 
     public const string GlobalRateLimitPolicyName = "global_rate_limit_policy";
 
-    public const string LlmHttpClientName = "LlmHttpClient";
-
     public const string SecretProtectorPurpose = "VaultedSecrets";
 
     public const string TraceIdHeaderName = "Trace-ID";
 
     public const string UserRateLimitPolicyName = "user_rate_limit_policy";
+
+    public const string VisionChatClientName = "VisionChatClient";
+
 }

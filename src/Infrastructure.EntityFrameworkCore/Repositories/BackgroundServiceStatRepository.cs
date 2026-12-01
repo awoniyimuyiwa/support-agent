@@ -17,9 +17,9 @@ class BackgroundServiceStatRepository(
     {
         var stat = await Find(
             bss => bss.Type == type,
-            true,
-            [],
-            cancellationToken) ?? new BackgroundServiceStat()
+            forUpdate: true,
+            includes: null,
+            cancellationToken: cancellationToken) ?? new BackgroundServiceStat()
             {
                 ExternalId = Guid.NewGuid(),
                 Type = type

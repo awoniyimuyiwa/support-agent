@@ -3,6 +3,8 @@
 @attribute [Authorize(Roles = Domain.Shared.Constants.AdminRoleName)]
 @layout MainLayout
 
+@using System.Net
+@using Api.Contracts.Models.V1
 @using Microsoft.AspNetCore.Authorization
 @using Microsoft.EntityFrameworkCore
 @using SqliteWasmHelper
@@ -43,6 +45,19 @@
                 <strong class="d-block">Offline Synchronisation Suspended</strong>
                 <span class="small text-secondary">One or more versions have server validation rejections. Please fix the properties outlined below to resume sync.</span>
             </div>
+        </div>
+    }
+
+    @* Info Banner for In-Progress File Validation (423 Locked) *@
+    @if (_infoAlert is { } alert)
+    {
+        <div class="alert alert-info alert-dismissible fade show border-0 shadow-sm d-flex align-items-center gap-3 mb-4 animate-fade-in" role="alert">
+            <span class="bi bi-hourglass-split fs-4 text-info"></span>
+            <div class="flex-grow-1">
+                <strong class="d-block">@alert.Title</strong>
+                <span class="small text-secondary">@alert.Message</span>
+            </div>
+            <button type="button" class="btn-close" aria-label="Close" @onclick="() => _infoAlert = null"></button>
         </div>
     }
 
@@ -302,6 +317,8 @@
     private bool _showDeleteModal;
     private DocumentVersion? _versionToDelete;
     private string? _deleteErrorMessage;
+
+    private (string Title, string Message)? _infoAlert;
 
     private bool IsSaveDisabled =>
         _isSubmitting
@@ -595,10 +612,38 @@
                     return;
                 }
 
-                var downloadResponse = await ApiClient.GetDocumentVersionDownloadUrl(
+                using var response = await ApiClient.GetDocumentVersionDownloadUrl(
                     version.Id,
                     inline: true);
 
+                if (response.StatusCode == HttpStatusCode.Locked)
+                {
+                    ApiValidationProblemDetails? problem = null;
+                    if (response.Content.Headers.ContentLength is not 0)
+                    {
+                        try
+                        {
+                            problem = await response.Content.ReadFromJsonAsync<ApiValidationProblemDetails>();
+                        }
+                        catch (System.Text.Json.JsonException)
+                        {
+                            // Fall back to default message if response body is not valid JSON
+                        }
+                    }
+
+                    _infoAlert = (
+                        problem?.Title ?? "File Validation in Progress",
+                        problem?.Detail ?? "This file is still being verified and will be ready shortly.");
+
+                    return;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return;
+                }
+
+                var downloadResponse = await response.Content.ReadFromJsonAsync<DownloadUrlResponse>();
                 if (downloadResponse is null || string.IsNullOrWhiteSpace(downloadResponse.Url))
                 {
                     return;

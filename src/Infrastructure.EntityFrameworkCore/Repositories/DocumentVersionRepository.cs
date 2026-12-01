@@ -11,11 +11,17 @@ class DocumentVersionRepository(
 {
     public async Task<DocumentVersionDto?> Get(
         Expression<Func<DocumentVersion, bool>> expression,
+        bool ignoreQueryFilters = false,
         CancellationToken cancellationToken = default)
     {
-        return await _context.Set<DocumentVersion>()
-            .Where(expression)
-            .ToDto()
+        var query = _context.Set<DocumentVersion>().Where(expression);
+
+        if (ignoreQueryFilters)
+        {
+            query = query.IgnoreQueryFilters();
+        }
+
+        return await query.ToDto()
             .FirstOrDefaultAsync(cancellationToken);
     }
 
@@ -52,6 +58,29 @@ class DocumentVersionRepository(
 
         return [.. existingIds];
     }
+
+    public async Task<HashSet<long>> GetVersionIdsWithChunks(
+        IReadOnlyCollection<long> versionIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (versionIds.Count == 0) { return []; }
+
+        var idsWithChunks = await _context.Set<DocumentChunk>() 
+            .IgnoreQueryFilters()
+            .Where(dc => versionIds.Contains(dc.DocumentVersionId))
+            .Select(dc => dc.DocumentVersionId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        return [.. idsWithChunks];
+    }
+
+    public Task<bool> HasChunks(
+        long id,
+        CancellationToken cancellationToken = default) =>
+        _context.Set<DocumentChunk>()
+        .IgnoreQueryFilters()
+        .AnyAsync(dc => dc.DocumentVersionId == id, cancellationToken);
 
     public Task<PaginatedList<DocumentVersionDto>> Paginate(
         DocumentVersionFilterDto? filter,

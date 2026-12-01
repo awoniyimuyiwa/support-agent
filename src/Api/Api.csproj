@@ -29,7 +29,7 @@
 		<PackageReference Include="Azure.Identity" />
 		<PackageReference Include="CommunityToolkit.Aspire.OllamaSharp" />
 		<PackageReference Include="DistributedLock.Postgres" />
-		<PackageReference Include="Mammoth" />
+		<PackageReference Include="DocumentFormat.OpenXml" />
 		<PackageReference Include="MaxMind.GeoIP2" />
 		<PackageReference Include="Microsoft.AgentGovernance.Extensions.Microsoft.Agents" />
 		<PackageReference Include="Microsoft.Agents.AI" />
@@ -46,15 +46,12 @@
 		<PackageReference Include="Microsoft.ML.Tokenizers" />
 		<PackageReference Include="Microsoft.OpenApi" />
 		<PackageReference Include="NWebsec.AspNetCore.Middleware" />
-		<PackageReference Include="OllamaSharp" />
 		<PackageReference Include="PdfPig" />
 		<PackageReference Include="RedisRateLimiting" />
 		<PackageReference Include="RedisRateLimiting.AspNetCore" />
-		<PackageReference Include="ReverseMarkdown" />
 		<PackageReference Include="Scalar.AspNetCore" />
 		<PackageReference Include="Swashbuckle.AspNetCore.SwaggerGen" />
 		<PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />
-		<PackageReference Include="System.ClientModel" />
 		<PackageReference Include="UAParser" />
 	</ItemGroup>
 

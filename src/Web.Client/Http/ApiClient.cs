@@ -41,19 +41,20 @@ public class ApiClient(HttpClient httpClient)
             cancellationToken);
 
     /// <summary>
-    /// Retrieves a pre-signed, read-only download URL for a specific document version.
+    /// Retrieves a pre-signed, read-only download URL response for a specific document version.
     /// </summary>
     /// <param name="id">The unique identifier of the document version.</param>
     /// <param name="inline">Whether the browser should attempt to display the file inline rather than downloading it as an attachment.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>The response containing the time-limited download URL.</returns>
-    public Task<DownloadUrlResponse?> GetDocumentVersionDownloadUrl(
+    /// <returns>The raw HTTP response from the server.</returns>
+    public Task<HttpResponseMessage> GetDocumentVersionDownloadUrl(
         Guid id,
         bool inline = false,
-        CancellationToken cancellationToken = default) => httpClient.GetFromJsonAsync<DownloadUrlResponse>( 
+        CancellationToken cancellationToken = default) =>
+        httpClient.GetAsync(
             $"v1/admin/document-versions/{id}/download-url?inline={inline.ToString().ToLowerInvariant()}",
             cancellationToken);
-    
+
     /// <summary>
     /// Fetches the current user authentication context and permission maps
     /// </summary>

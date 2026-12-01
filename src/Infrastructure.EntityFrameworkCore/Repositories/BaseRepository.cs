@@ -10,16 +10,32 @@ abstract class BaseRepository<T>(ApplicationDbContext context) : IRepository<T> 
 
     public virtual void Add(T entity) => _context.Add(entity);
 
-    public virtual async Task<T?> Find(
+    public async Task<T?> Find(
         Expression<Func<T, bool>> expression,
         bool forUpdate = false,
         string[]? includes = null,
+        bool ignoreQueryFilters = false,
         CancellationToken cancellationToken = default)
     {
         IQueryable<T> query = _context.Set<T>();
-        if (!forUpdate) query = query.AsNoTracking();
-        if (includes != null)
-            foreach (var path in includes) query = query.Include(path);
+
+        if (ignoreQueryFilters)
+        {
+            query = query.IgnoreQueryFilters();
+        }
+
+        if (!forUpdate)
+        {
+            query = query.AsNoTracking();
+        }
+
+        if (includes is { Length: > 0 })
+        {
+            foreach (var include in includes)
+            {
+                query = query.Include(include);
+            }
+        }
 
         return await query.FirstOrDefaultAsync(expression, cancellationToken);
     }

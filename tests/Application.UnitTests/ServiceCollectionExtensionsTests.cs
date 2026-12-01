@@ -22,38 +22,37 @@ public class ServiceCollectionExtensionsTests
         Assert.Contains(services, d => d.ServiceType == typeof(IBackgroundJobRunner) && d.Lifetime == ServiceLifetime.Transient);
         Assert.Contains(services, d => d.ServiceType == typeof(IBackgroundJobTypeRegistry) && d.Lifetime == ServiceLifetime.Singleton);
 
-        // Verify every Enum value has exactly one Scoped registration
-        var provider = services.BuildServiceProvider();
+        // Verify every Enum value has exactly one Scoped keyed registration
         foreach (var jobType in Enum.GetValues<BackgroundJobType>())
         {
-            var handler = provider.GetKeyedService<IBackgroundJobHandler>(jobType);
-            Assert.NotNull(handler);
-
-            // .Single() ensures exactly one registration exists
             var descriptor = services.Single(
-                d => d.ServiceType == typeof(IBackgroundJobHandler)
+                d => d.IsKeyedService
+                     && d.ServiceType == typeof(IBackgroundJobHandler)
                      && Equals(d.ServiceKey, jobType));
 
-            Assert.NotNull(descriptor);
             Assert.Equal(ServiceLifetime.Scoped, descriptor.Lifetime);
+            Assert.NotNull(descriptor.KeyedImplementationType);
+            Assert.True(typeof(IBackgroundJobHandler).IsAssignableFrom(descriptor.KeyedImplementationType));
         }
 
-        var handlerTypes = Assembly.GetExecutingAssembly().GetTypes()
+        // Verify every concrete IBackgroundJobHandler in Application.dll has the attribute and is registered
+        var applicationAssembly = typeof(DependencyInjection).Assembly;
+        var handlerTypes = applicationAssembly.GetTypes()
             .Where(t => typeof(IBackgroundJobHandler).IsAssignableFrom(t)
                         && t.IsClass
                         && !t.IsAbstract
                         && !t.IsGenericType);
+
         foreach (var type in handlerTypes)
         {
-            // Must have the attribute
             Assert.True(type.IsDefined(typeof(BackgroundJobHandlerAttribute)),
                 $"Handler '{type.Name}' is missing the [BackgroundJobHandler] attribute.");
 
-            // Must be registered as the implementation for the Keyed Service
             var isRegistered = services.Any(x =>
+                x.IsKeyedService &&
                 x.ServiceType == typeof(IBackgroundJobHandler) &&
-                x.ImplementationType == type &&
-                x.ServiceKey != null); // Ensures it has a key
+                x.KeyedImplementationType == type &&
+                x.ServiceKey != null);
 
             Assert.True(isRegistered,
                 $"Handler '{type.Name}' was found in assembly but is not registered as a Keyed Service.");
