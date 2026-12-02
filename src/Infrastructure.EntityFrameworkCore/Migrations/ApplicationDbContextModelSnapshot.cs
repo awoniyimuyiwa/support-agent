@@ -586,7 +586,8 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
                         .HasDatabaseName("IX_DocumentVersions_CursorPagination");
 
                     b.HasIndex("DocumentId", "CreatedAt")
-                        .IsDescending(false, true);
+                        .IsDescending(false, true)
+                        .HasFilter("\"IsDeleted\" = false");
 
                     b.HasIndex("UpdatedAt", "Id")
                         .HasDatabaseName("IX_DocumentVersions_DeltaCursorPagination");

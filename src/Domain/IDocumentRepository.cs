@@ -13,6 +13,10 @@ public interface IDocumentRepository : IRepository<Document>
         IReadOnlyCollection<string> names,
         CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyCollection<DocumentChunkDto>> GetChunksByIndices(
+        IReadOnlyCollection<(long DocumentVersionId, uint Index)> targets,
+        CancellationToken cancellationToken = default);
+
     Task<PaginatedList<DocumentDto>> Paginate(
         DocumentFilterDto? filter,
         int pageNumber = Constants.MinPageNumber,

@@ -32,6 +32,44 @@ class DocumentRepository(
             .ToDictionaryAsync(x => x.Name, cancellationToken);
     }
 
+    public async Task<IReadOnlyCollection<DocumentChunkDto>> GetChunksByIndices(
+         IReadOnlyCollection<(long DocumentVersionId, uint Index)> targets,
+         CancellationToken cancellationToken = default)
+    {
+        if (targets.Count == 0)
+        {
+            return [];
+        }
+
+        var versionIds = targets
+            .Select(t => t.DocumentVersionId)
+            .Distinct()
+            .ToList();
+
+        var indices = targets
+            .Select(t => t.Index)
+            .Distinct()
+            .ToList();
+
+        var candidates = await _context.DocumentChunks
+            .AsNoTracking()
+            .Where(dc => versionIds.Contains(dc.DocumentVersionId) && indices.Contains(dc.Index))
+            .Select(dc => new DocumentChunkDto(
+                0d,
+                dc.DocumentVersion.DocumentId,
+                dc.DocumentVersionId,
+                dc.Content,
+                dc.Index))
+            .ToListAsync(cancellationToken);
+
+        var targetSet = targets.ToHashSet();
+
+        return [.. candidates
+            .Where(c => targetSet.Contains((c.DocumentVersionId, c.Index)))
+            .OrderBy(c => c.DocumentVersionId)
+            .ThenBy(c => c.Index)];
+    }
+
     public Task<PaginatedList<DocumentDto>> Paginate(
         DocumentFilterDto? filter,
         int pageNumber = Constants.MinPageNumber,
@@ -51,41 +89,46 @@ class DocumentRepository(
             cancellationToken);
 
     public async Task<IReadOnlyCollection<DocumentChunkDto>> SemanticSearch(
-        float[] prompt,
-        int maxResults = 5,
-        CancellationToken cancellationToken = default)
+         float[] prompt,
+         int maxResults = 5,
+         CancellationToken cancellationToken = default)
     {
-        // Temporarily increase dynamic search window evaluation sizes (Default is 40) 
-        // Highly recommended for accuracy.
-        await _context.Database.ExecuteSqlRawAsync(
-             "SET local pgvector.ef_search = 100;", 
-             cancellationToken);
-    
-        var results = await _context.DocumentChunks
-           .Where(dc => dc.Vector != null
-                        // The version & parent document IsDeleted checks are injected automatically by EF Core
-                        && dc.DocumentVersion.CreatedAt == _context.DocumentVersions
-                        .Where(dv => dv.DocumentId == dc.DocumentVersion.DocumentId)
-                        .Max(dv => dv.CreatedAt))
-           .Select(dc => new
-            {
-               Distance = dc.Vector!.CosineDistance(prompt),
-               dc.DocumentVersion.DocumentId,
-               dc.DocumentVersionId,
-               dc.Content,
-               dc.Index
-           }).OrderBy(dc => dc.Distance)
-           .Take(maxResults)
-           .ToListAsync(cancellationToken);
+        // SET LOCAL requires an explicit transaction block; otherwise PostgreSQL resets hnsw.ef_search immediately
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
 
-        return [.. results
+        // Temporarily increase dynamic search window evaluation size (default is 40) for higher recall
+        await _context.Database.ExecuteSqlRawAsync(
+            "SET LOCAL hnsw.ef_search = 100;",
+            cancellationToken);
+
+        var results = await _context.DocumentChunks
+            .AsNoTracking()
+            .Where(dc => dc.Vector != null
+                         // The version & parent document IsDeleted checks are injected automatically by EF Core
+                         && dc.DocumentVersion.CreatedAt == _context.DocumentVersions
+                             .Where(dv => dv.DocumentId == dc.DocumentVersion.DocumentId)
+                             .Max(dv => dv.CreatedAt))
+            .Select(dc => new
+            {
+                Distance = dc.Vector!.CosineDistance(prompt),
+                dc.DocumentVersion.DocumentId,
+                dc.DocumentVersionId,
+                dc.Content,
+                dc.Index
+            })
             .Where(r => r.Distance < 0.6)
-            .Select(r => new DocumentChunkDto(
-                r.Distance,
-                r.DocumentId,
-                r.DocumentVersionId,
-                r.Content,
-                r.Index))];
+            .OrderBy(r => r.Distance)
+            .Take(maxResults)
+            .ToListAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+
+        return [.. results.Select(r => new DocumentChunkDto(
+            r.Distance,
+            r.DocumentId,
+            r.DocumentVersionId,
+            r.Content,
+            r.Index))];
     }
 
     public Task<CursorList<DocumentDto>> Stream(

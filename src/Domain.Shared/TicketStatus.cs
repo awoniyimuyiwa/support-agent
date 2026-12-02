@@ -15,5 +15,7 @@ public enum TicketStatus
 
     Resolved,
 
-    Closed
+    Closed,
+
+    Escalated
 }

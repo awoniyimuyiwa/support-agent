@@ -229,10 +229,12 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
              .Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
 
             // Optimizes the subquery computing the latest active version via Max(CreatedAt).
+            // Filtered to active versions so soft-deleted rows are excluded from the index leaf scan.
             // Not unique to avoid collision when multiple versions are synced at the exact same time.
             // Sorted descending to give the database instant O(1) access to the maximum timestamp leaf.
-            documentVersion.HasIndex(dv => new { dv.DocumentId, dv.CreatedAt })    
-            .IsDescending(false, true); // (DocumentId ASC, CreatedAt DESC)
+            documentVersion.HasIndex(dv => new { dv.DocumentId, dv.CreatedAt })
+                .HasFilter("\"IsDeleted\" = false")
+                .IsDescending(false, true); // (DocumentId ASC, CreatedAt DESC)
 
             // Enforces global uniqueness across all active document versions to prevent duplicate uploads.
             // By filtering out soft-deleted records, PostgreSQL allows 
