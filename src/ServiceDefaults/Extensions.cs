@@ -62,12 +62,18 @@ public static class Extensions
             {
                 metrics.AddAspNetCoreInstrumentation()
                     .AddHttpClientInstrumentation()
-                    .AddRuntimeInstrumentation();
+                    .AddRuntimeInstrumentation()
+                    .AddMeter("*Microsoft.Extensions.AI*")
+                    .AddMeter("*Microsoft.Agents.AI*")
+                    .AddMeter("AgentGovernance*");
             })
             .WithTracing(tracing =>
             {
                 tracing.AddSource(appName)
-                    .AddAspNetCoreInstrumentation(tracing =>
+                      .AddSource("*Microsoft.Extensions.AI*")
+                      .AddSource("*Microsoft.Agents.AI*")
+                      .AddSource("AgentGovernance*")
+                      .AddAspNetCoreInstrumentation(tracing =>
                         // Exclude health check requests from tracing
                         tracing.Filter = context =>
                             !context.Request.Path.StartsWithSegments(HealthEndpointPath)

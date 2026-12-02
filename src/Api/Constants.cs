@@ -14,6 +14,12 @@ public class Constants
 
     public const string SecretProtectorPurpose = "VaultedSecrets";
 
+    public const string SupportAgentId = "did:mesh:customer-support-agent-001";
+
+    public const string SupportAgentName = "SupportAgent";
+
+    public const string SupportAgentRequestContextKey = "AgentRequestContext";
+
     public const string TraceIdHeaderName = "Trace-ID";
 
     public const string UserRateLimitPolicyName = "user_rate_limit_policy";

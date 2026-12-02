@@ -1,6 +1,8 @@
 ﻿using AgentGovernance;
 using Microsoft.Extensions.AI;
+using System.Runtime.CompilerServices;
 using System.Security;
+using System.Text.Json;
 
 namespace Api.AI;
 
@@ -13,42 +15,82 @@ public class CustomDelegatingChatClient(
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        // STRICT METADATA ENFORCEMENT
-        if (options?.AdditionalProperties == null 
-            || !options.AdditionalProperties.TryGetValue("AgentId", out var aId) 
+        EnforceGovernance(messages, options);
+        return await base.GetResponseAsync(messages, options, cancellationToken);
+    }
+
+    public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+        IEnumerable<ChatMessage> messages,
+        ChatOptions? options = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        EnforceGovernance(messages, options);
+
+        await foreach (var update in base.GetStreamingResponseAsync(messages, options, cancellationToken))
+        {
+            yield return update;
+        }
+    }
+
+    private void EnforceGovernance(IEnumerable<ChatMessage> messages, ChatOptions? options)
+    {
+        if (options?.AdditionalProperties == null
+            || !options.AdditionalProperties.TryGetValue("AgentId", out var aId)
             || string.IsNullOrWhiteSpace(aId?.ToString()))
         {
-            throw new ArgumentException("Governance Violation: Any execution via the CustomDelegatingChatClient must explicitly define a non-empty 'AgentId' within ChatOptions.AdditionalProperties.");
-        }
-
-        if (!options.AdditionalProperties.TryGetValue("ToolName", out var tName) ||
-            string.IsNullOrWhiteSpace(tName?.ToString()))
-        {
-            throw new ArgumentException("Governance Violation: Any execution via the CustomDelegatingChatClient must explicitly define a non-empty 'ToolName' within ChatOptions.AdditionalProperties.");
+            throw new ArgumentException("Governance Violation: Any execution via CustomDelegatingChatClient must define a non-empty 'AgentId' in ChatOptions.AdditionalProperties.");
         }
 
         string agentId = aId.ToString()!;
-        string toolName = tName.ToString()!;
+        string operationName = options.AdditionalProperties.TryGetValue("ToolName", out var tName) && !string.IsNullOrWhiteSpace(tName?.ToString())
+            ? tName.ToString()!
+            : "ChatCompletion";
 
-        // INBOUND TARGETED ACCESS CHECKS
-        var latestMessage = messages.LastOrDefault(m => m.Role == ChatRole.User || m.Role == ChatRole.Tool);
+        // Inspect all trailing User or Tool messages since the last Assistant/System turn
+        // so parallel tool results are all scanned without re-evaluating prior history turns.
+        var latestTurnMessages = messages
+            .Reverse()
+            .TakeWhile(m => m.Role == ChatRole.User || m.Role == ChatRole.Tool)
+            .Reverse();
 
-        if (latestMessage != null && !string.IsNullOrWhiteSpace(latestMessage.Text))
+        foreach (var message in latestTurnMessages)
         {
-            // Enterprise FIDES Policy Evaluation (Run exactly once per call)
-            // AgentGuard has already sanitized and verified the text content by this point!
-            var governanceResult = governanceKernel.EvaluateToolCall(
-                agentId: agentId,
-                toolName: toolName,
-                args: new() { ["input"] = latestMessage.Text });
-
-            if (!governanceResult.Allowed)
+            if (message.Role == ChatRole.User && !string.IsNullOrWhiteSpace(message.Text))
             {
-                throw new SecurityException($"Agent Governance Blocked Execution. Reason: {governanceResult.Reason}");
+                EvaluatePayload(agentId, operationName, message.Text);
+            }
+            else if (message.Role == ChatRole.Tool)
+            {
+                foreach (var toolResult in message.Contents.OfType<FunctionResultContent>())
+                {
+                    if (toolResult.Result is null)
+                    {
+                        continue;
+                    }
+
+                    string payload = toolResult.Result is string s
+                        ? s
+                        : JsonSerializer.Serialize(toolResult.Result);
+
+                    if (!string.IsNullOrWhiteSpace(payload))
+                    {
+                        EvaluatePayload(agentId, operationName, payload);
+                    }
+                }
             }
         }
+    }
 
-        // DISPATCH SECURE PAYLOAD DOWN THE PIPELINE
-        return await base.GetResponseAsync(messages, options, cancellationToken);
+    private void EvaluatePayload(string agentId, string operationName, string payload)
+    {
+        var governanceResult = governanceKernel.EvaluateToolCall(
+            agentId: agentId,
+            toolName: operationName,
+            args: new Dictionary<string, object> { ["input"] = payload });
+
+        if (!governanceResult.Allowed)
+        {
+            throw new SecurityException($"Agent Governance Blocked Execution. Reason: {governanceResult.Reason}");
+        }
     }
 }

@@ -8,7 +8,7 @@ policies:
     description: "Deny ticket updates if the data vector signature originated from untrusted user parameters"
     target:
       agentId: "did:mesh:customer-support-agent-001"
-      toolName: "UpdateTicketStatusAsync" 
+      toolName: "UpdateTicketStatus" 
     condition:
       # Ring 3 represents untrusted text payloads flagged by AgentGuard
       expression: "request.args.input.execution_ring > 1" 
@@ -20,7 +20,7 @@ policies:
     description: "Allow the agent to search text datasets using arbitrary query prompts"
     target:
       agentId: "did:mesh:customer-support-agent-001"
-      toolName: "SearchKnowledgeBaseAsync" 
+      toolName: "SearchKnowledgeBase" 
     condition:
       expression: "request.args.input.execution_ring <= 3"
     effect: "Allow"
