@@ -151,6 +151,20 @@ public static class DtoMappers
                 dto.IsDeleted);
     }
 
+    extension(TicketMessageDto dto)
+    {
+        public TicketMessageSyncItem Model =>
+            new(
+                dto.Id,
+                dto.TicketId,
+                dto.Content,
+                dto.Sender,
+                dto.SourceName,
+                dto.CreatedAt,
+                dto.UpdatedAt,
+                dto.IsDeleted);
+    }
+
     extension(UserDto dto)
     {
         public UserResponse Model =>

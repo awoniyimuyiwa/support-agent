@@ -10,6 +10,15 @@ namespace Infrastructure.EntityFrameworkCore.Repositories;
 class TicketRepository(
     ApplicationDbContext context) : BaseRepository<Ticket>(context), ITicketRepository
 {
+    static readonly TicketMessageSender[] PublicSenders =
+    [
+        TicketMessageSender.User,
+        TicketMessageSender.Assistant,
+        TicketMessageSender.Admin
+    ];
+
+    public virtual void AddMessage(TicketMessage ticketMessage) => _context.Add(ticketMessage);
+
     public async Task<TicketDto?> Get(
         Expression<Func<Ticket, bool>> expression,
         CancellationToken cancellationToken = default)
@@ -20,17 +29,79 @@ class TicketRepository(
             .FirstOrDefaultAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyCollection<long>> GetIds(
-        Expression<Func<Ticket, bool>> expression,
-        int batchSize,
+    public async Task<IReadOnlySet<Guid>> GetExistingMessageIds(
+        IReadOnlyCollection<Guid> messageIds,
         CancellationToken cancellationToken = default)
     {
-        return await _context.Set<Ticket>()
-            .Where(expression)
-            .Select(t => t.Id)
-            .Take(batchSize)
+        if (messageIds.Count == 0) { return new HashSet<Guid>(); }
+
+        var ids = await _context.Set<TicketMessage>()
+            .Where(m => messageIds.Contains(m.ExternalId))
+            .Select(m => m.ExternalId)
             .ToListAsync(cancellationToken);
+
+        return ids.ToHashSet();
     }
+
+    public async Task<Guid?> GetLatestUserMessageId(
+        Guid ticketId,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.Set<TicketMessage>()
+            .Where(m => m.Ticket.ExternalId == ticketId && m.Sender == TicketMessageSender.User)
+            .OrderByDescending(m => m.CreatedAt)
+            .ThenByDescending(m => m.Id)
+            .Select(m => (Guid?)m.ExternalId)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<TicketMessageDto>> GetRecentMessages(
+        Guid ticketId,
+        int limit = 10,
+        CancellationToken cancellationToken = default)
+    {
+        var recentDescending = await _context.Set<TicketMessage>()
+            .Where(m => m.Ticket.ExternalId == ticketId && PublicSenders.Contains(m.Sender))
+            .OrderByDescending(m => m.CreatedAt)
+            .ThenByDescending(m => m.Id)
+            .Take(limit)
+            .ToDto()
+            .ToListAsync(cancellationToken);
+
+        recentDescending.Reverse();
+
+        return recentDescending;
+    }
+
+    public async Task<IReadOnlySet<Guid>> GetValidIds(
+        IReadOnlyCollection<Guid> ticketIds,
+        long? userId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (ticketIds.Count == 0) { return new HashSet<Guid>(); }
+
+        var ids = await _context.Set<Ticket>()
+            .Where(t => ticketIds.Contains(t.ExternalId) && t.Status != TicketStatus.Closed)
+            .WhereIf(userId != null, t => t.UserId == userId)
+            .Select(t => t.ExternalId)
+            .ToListAsync(cancellationToken);
+
+        return ids.ToHashSet();
+    }
+
+    public Task<PaginatedList<TicketMessageDto>> PaginateMessages(
+        Guid ticketId,
+        bool includeInternalTraces,
+        int pageNumber = Constants.MinPageNumber,
+        int pageSize = Constants.MaxPageSize,
+        CancellationToken cancellationToken = default) =>
+        ApplyFilter(ticketId, includeInternalTraces)
+            .ToPaginatedList<TicketMessage, TicketMessageDto, TicketMessageDto>(
+                pageNumber,
+                pageSize,
+                q => q.ToDto(),
+                m => m.CreatedAt,
+                cancellationToken: cancellationToken);
 
     public Task<PaginatedList<TicketDto>> Paginate(
         TicketFilterDto? filter,
@@ -86,6 +157,28 @@ class TicketRepository(
             q => q.ToInternalDto(),
             cancellationToken);
 
+    public Task<CursorList<TicketMessageDto>> StreamMessageDeltas(
+        Cursor? cursor,
+        DateTimeOffset until,
+        bool includeInternalTraces,
+        long? userId = null,
+        Guid? ticketId = null,
+        int pageSize = Constants.MaxPageSize,
+        CancellationToken cancellationToken = default) =>
+        _context.Set<TicketMessage>()
+        .WhereIf(userId != null, m => m.Ticket.UserId == userId)
+        .WhereIf(ticketId != null, m => m.Ticket.ExternalId == ticketId)
+        .WhereIf(!includeInternalTraces, m => PublicSenders.Contains(m.Sender))
+        .ToDeltaCursorList<
+            TicketMessage,
+            InternalTicketMessageDto,
+            TicketMessageDto>(
+            cursor,
+            until,
+            pageSize,
+            q => q.ToInternalDto(),
+            cancellationToken);
+
     private IQueryable<Ticket> ApplyFilter(TicketFilterDto filter)
     {
         return _context.Set<Ticket>()
@@ -95,5 +188,14 @@ class TicketRepository(
             .WhereIf(filter.Statuses != null && filter.Statuses.Length > 0, t => filter.Statuses!.Contains(t.Status ))
             .WhereIf(filter.UpdatedFrom != null, t => t.UpdatedAt >= filter!.UpdatedFrom)
             .WhereIf(filter.UpdatedTo != null, t => t.UpdatedAt <= filter!.UpdatedTo);
+    }
+
+    private IQueryable<TicketMessage> ApplyFilter(
+        Guid ticketId,
+        bool includeInternalTraces)
+    {
+        return _context.Set<TicketMessage>()
+            .Where(m => m.Ticket.ExternalId == ticketId)
+            .WhereIf(!includeInternalTraces, m => PublicSenders.Contains(m.Sender));
     }
 }

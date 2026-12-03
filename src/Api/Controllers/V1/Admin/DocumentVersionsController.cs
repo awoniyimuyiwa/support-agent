@@ -81,13 +81,13 @@ public class DocumentVersionsController(
     /// Creates a batch of new document versions
     /// </summary>
     /// <param name="input">Batch of new document versions</param>
-    /// <response code="200">When there are no errors</response>
+    /// <response code="201">When there are no errors</response>
     /// <response code="400">When there are validation errors</response>
     /// <response code="401">When user is not authenticated.</response>
     /// <response code="403">When the user is not authorized to access this resource.</response>
     [HttpPost]
     [Idempotent]
-    [ProducesResponseType(typeof(CreateDocumentVersionResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(CreateDocumentVersionResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -115,7 +115,9 @@ public class DocumentVersionsController(
             [.. input.Items.Select(i => i.ToDto(documentIdMap))],
             HttpContext.RequestAborted);
 
-        return base.Ok(new CreateDocumentVersionResponse([.. items.Select(i => i.Model)]));
+        return StatusCode(    
+            StatusCodes.Status201Created,    
+            new CreateDocumentVersionResponse([.. items.Select(i => i.Model)]));
     }
 
     /// <summary>

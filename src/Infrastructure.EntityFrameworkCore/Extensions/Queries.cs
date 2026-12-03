@@ -245,10 +245,7 @@ static class Queries
                 d.ConcurrencyStamp,
                 d.IsDeleted));
         }
-    }
 
-    extension(IQueryable<Document> query)
-    {
         public IQueryable<DocumentDto> ToDto()
         {
             return query.Select(d => new DocumentDto(
@@ -276,10 +273,7 @@ static class Queries
                 d.ConcurrencyStamp,
                 d.IsDeleted));
         }
-    }
 
-    extension(IQueryable<DocumentCategory> query)
-    {
         public IQueryable<DocumentCategoryDto> ToDto()
         {
             return query.Select(d => new DocumentCategoryDto(
@@ -308,10 +302,7 @@ static class Queries
                 dv.ConcurrencyStamp,
                 dv.IsDeleted));
         }
-    }
 
-    extension(IQueryable<DocumentVersion> query)
-    {
         public IQueryable<InternalDocumentVersionDto> ToInternalDto()
         {
             return query.Select(dv => new InternalDocumentVersionDto(
@@ -345,10 +336,7 @@ static class Queries
                 t.ConcurrencyStamp,
                 t.IsDeleted));
         }
-    }
 
-    extension(IQueryable<Ticket> query)
-    {
         public IQueryable<TicketDto> ToDto()
         {
             return query.Select(t => new TicketDto(
@@ -362,6 +350,38 @@ static class Queries
                 t.UpdatedAt,
                 t.ConcurrencyStamp,
                 t.IsDeleted));
+        }
+    }
+
+    extension(IQueryable<TicketMessage> query)
+    {
+        public IQueryable<InternalTicketMessageDto> ToInternalDto()
+        {
+            return query.Select(m => new InternalTicketMessageDto(
+                m.Id,
+                m.ExternalId,
+                m.Ticket.ExternalId,
+                m.Content,
+                m.Sender,
+                m.SourceName,
+                m.UserId,
+                m.CreatedAt,
+                m.UpdatedAt,
+                m.IsDeleted));
+        }
+
+        public IQueryable<TicketMessageDto> ToDto()
+        {
+            return query.Select(m => new TicketMessageDto(
+                m.ExternalId,
+                m.Ticket.ExternalId,
+                m.Content,
+                m.Sender, 
+                m.SourceName,
+                m.UserId,
+                m.CreatedAt,
+                m.UpdatedAt,
+                m.IsDeleted));
         }
     }
 }

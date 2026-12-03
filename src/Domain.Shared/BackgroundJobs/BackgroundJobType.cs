@@ -10,6 +10,6 @@
 public enum BackgroundJobType
 {
     Email,
-    DocumentVersionCreated
+    DocumentVersionCreated,
+    TicketMessageCreated
 }
-

@@ -22,6 +22,31 @@ public class TicketsController(
     TimeProvider timeProvider) : ControllerBase
 {
     /// <summary>
+    /// Creates a batch of customer ticket messages and queues asynchronous AI agent processing.
+    /// </summary>
+    /// <remarks>
+    /// Supports offline-first batch synchronization across one or more tickets owned by the authenticated user.
+    /// </remarks>
+    /// <param name="request">The batch of customer messages to persist.</param>
+    /// <response code="201">When there are no errors</response>
+    /// <response code="400">When there are validation errors</response>
+    /// <response code="401">When user is not authenticated.</response>
+    /// <response code="403">When the user is not authorized to access this resource.</response>
+    [HttpPost("messages")]
+    [Idempotent]
+    [ProducesResponseType(typeof(CreateTicketMessageResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public Task<ActionResult<CreateTicketMessageResponse>> CreateMessages(
+        [FromBody] CreateTicketMessageRequest request)
+        => this.CreateMessages(
+            request,
+            ticketRepository,
+            ticketService,
+            isAdmin: false);
+
+    /// <summary>
     /// Streams ticket deltas for the authenticated user using cursor-based pagination.
     /// </summary>
     /// <param name="next">The opaque encrypted cursor token from the previous response. Pass null for the first page.</param>
@@ -29,32 +54,42 @@ public class TicketsController(
     /// <response code="200">When there are no errors</response>
     [HttpGet("stream-deltas")]
     [ProducesResponseType(typeof(DeltaResponse<TicketSyncResponseItem>), StatusCodes.Status200OK)]
-    public async Task<ActionResult<DeltaResponse<TicketSyncResponseItem>>> StreamDeltas(
-        [FromQuery][MaxLength(Domain.Shared.Constants.StringMaxLength)] string? next,
-        [FromQuery] int pageSize = Domain.Shared.Constants.MaxPageSize)
-    {
-        var cursor = next.ToDeltaCursor<TicketSyncResponseItem>(dataProtector);
+    public Task<ActionResult<DeltaResponse<TicketSyncResponseItem>>> StreamDeltas(
+        [FromQuery] [MaxLength(Domain.Shared.Constants.StringMaxLength)] string? next,
+        [FromQuery, Range(Domain.Shared.Constants.MinPageSize, Domain.Shared.Constants.MaxPageSize)] int pageSize = Domain.Shared.Constants.MaxPageSize)
+        => this.StreamDeltas(
+            next, 
+            pageSize, 
+            dataProtector, 
+            ticketRepository,
+            timeProvider, 
+            isAdmin: false);
 
-        if (!string.IsNullOrWhiteSpace(next) && cursor is null)
-        {
-            ModelState.AddModelError(nameof(next), Contracts.Constants.InvalidErrorMessage);
-            return ValidationProblem();
-        }
-
-        var until = timeProvider.GetUtcNow();
-
-        var cursorList = await ticketRepository.StreamDeltas(
-            cursor,
-            until,
-            User.UserId,
+    /// <summary>
+    /// Streams ticket message deltas for the authenticated user using cursor-based pagination.
+    /// </summary>
+    /// <remarks>
+    /// Only returns messages for tickets owned by the current user and excludes internal AI agent,
+    /// tool execution, and system trace entries.
+    /// </remarks>
+    /// <param name="next">The opaque encrypted cursor token from the previous response. Pass null for the first page.</param>
+    /// <param name="ticketId">Optional external GUID of a specific ticket to filter messages for.</param>
+    /// <param name="pageSize">The number of records per page chunk slice.</param>
+    /// <response code="200">When there are no errors</response>
+    [HttpGet("messages/stream-deltas")]
+    [ProducesResponseType(typeof(DeltaResponse<TicketMessageSyncItem>), StatusCodes.Status200OK)]
+    public Task<ActionResult<DeltaResponse<TicketMessageSyncItem>>> StreamMessageDeltas(
+        [FromQuery] [MaxLength(Domain.Shared.Constants.StringMaxLength)] string? next,
+        [FromQuery] Guid? ticketId = null,
+        [FromQuery, Range(Domain.Shared.Constants.MinPageSize, Domain.Shared.Constants.MaxPageSize)] int pageSize = Domain.Shared.Constants.MaxPageSize)
+        => this.StreamMessageDeltas(
+            next,
+            ticketId,
             pageSize,
-            HttpContext.RequestAborted);
-
-        return Ok(new DeltaResponse<TicketSyncResponseItem>(
-            [.. cursorList.Items.Select(t => t.Model)],
-            cursorList.Next,
-            until));
-    }
+            dataProtector,
+            ticketRepository,
+            timeProvider,
+            isAdmin: false);
 
     /// <summary>
     /// Synchronizes an offline batch of tickets for the authenticated user with the server.

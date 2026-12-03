@@ -40,7 +40,8 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
 
     public DbSet<Ticket> Tickets => Set<Ticket>();
 
-  
+    public DbSet<TicketMessage> TicketMessages => Set<TicketMessage>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         // Enable the pgvector database engine extension natively in PostgreSQL
@@ -257,9 +258,6 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
 
         modelBuilder.Entity<Ticket>(ticket =>
         {
-            // Apply global query filter to exclude soft-deleted items automatically
-            ticket.HasQueryFilter(t => !t.IsDeleted);
-
             // Restrict property string lengths to protect against overflow memory loads
             ticket.Property(t => t.Title).HasMaxLength(Constants.StringMaxLength).IsRequired();
             ticket.Property(t => t.Description).HasMaxLength(Constants.MaxExceptionLength).IsRequired();
@@ -268,6 +266,37 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
             .WithMany()
             .HasForeignKey(t => t.UserId)
             .IsRequired();
+        });
+
+        modelBuilder.Entity<TicketMessage>(ticketMessage =>
+        {
+            // Restrict property string lengths to protect against overflow memory loads
+            ticketMessage.Property(m => m.Content)
+                .HasMaxLength(Constants.MessageMaxLength)
+                .IsRequired();
+
+            ticketMessage.Property(m => m.SourceName)
+                .HasMaxLength(Constants.StringMaxLength);
+
+            ticketMessage.Property(m => m.Sender)
+                .IsRequired();
+
+            ticketMessage.HasIndex(m => m.ExternalId)
+                .IsUnique();
+
+            ticketMessage.HasOne(m => m.Ticket)
+                .WithMany()
+                .HasForeignKey(m => m.TicketId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            ticketMessage.HasOne(m => m.User)
+                .WithMany()
+                .HasForeignKey(m => m.UserId)
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            // Composite index optimized for GET ticket messages (admin and role-filtered queries ordered by CreatedAt)
+            ticketMessage.HasIndex(m => new { m.TicketId, m.Sender, m.CreatedAt });
         });
 
         // Find all entity types that are a subclass of Entity

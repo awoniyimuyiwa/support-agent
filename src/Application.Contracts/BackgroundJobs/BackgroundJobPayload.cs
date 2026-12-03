@@ -29,6 +29,10 @@ namespace Application.Contracts.BackgroundJobs;
 
 public abstract record BackgroundJobPayload;
 
+public record TicketMessageCreated(
+    Guid TicketId,
+    Guid MessageId) : BackgroundJobPayload;
+
 public record DocumentVersionCreated(Guid Id) : BackgroundJobPayload;
 
 public record EmailJobPayload(

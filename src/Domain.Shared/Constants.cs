@@ -18,6 +18,12 @@ public class Constants
 
     public const int MaxRowsToSkip = 50000;
 
+    /// <summary>
+    /// Maximum character length allowed for ticket message content, accommodating detailed AI replies
+    /// and internal tool/RAG payloads while preventing unbounded memory loads.
+    /// </summary>
+    public const int MessageMaxLength = 32000;
+
     public const int MinPageNumber = 1;
     public const int MinPageSize = 1;
    

@@ -5,6 +5,12 @@ namespace Application.Contracts;
 
 public interface ITicketService
 {
+    Task<IReadOnlyCollection<TicketMessageDto>> AddMessages(
+        IReadOnlyCollection<CreateTicketMessageDto> dtos,
+        long userId,
+        bool isAdmin,
+        CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Synchronizes tickets between client and server.
     /// </summary>
@@ -37,3 +43,8 @@ public record TicketSyncDto(
 {
     public IReadOnlyCollection<TicketSyncItemDto> Items { get; init; } = Items ?? [];
 }
+
+public record CreateTicketMessageDto(
+    Guid Id,
+    Guid TicketId,
+    string Content);

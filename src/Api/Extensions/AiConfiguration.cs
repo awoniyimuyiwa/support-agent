@@ -90,7 +90,7 @@ public static class AiConfiguration
                     .UseFunctionInvocation(configure: client =>
                     {
                         client.FunctionInvoker = (context, cancellationToken) =>
-                            InvokeWithGovernanceAsync(
+                            InvokeWithGovernance(
                                 context, 
                                 governanceKernel, 
                                 logger,
@@ -141,6 +141,7 @@ public static class AiConfiguration
 
         private IServiceCollection AddSupportAgent(AiOptions aiOptions)
         {
+            services.AddScoped<ISupportAgentRunner, SupportAgentRunner>();
             services.AddKeyedScoped<AIAgent>(Constants.SupportAgentName, (sp, _) =>
             {
                 var chatClient = sp.GetRequiredService<IChatClient>();
@@ -179,7 +180,7 @@ public static class AiConfiguration
         }
     }
 
-    private static async ValueTask<object?> InvokeWithGovernanceAsync(
+    private static async ValueTask<object?> InvokeWithGovernance(
         FunctionInvocationContext context,
         GovernanceKernel governanceKernel,
         ILogger logger,

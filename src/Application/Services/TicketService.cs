@@ -1,4 +1,5 @@
 ﻿using Application.Contracts;
+using Application.Contracts.BackgroundJobs;
 using Domain;
 using Domain.Shared;
 using Microsoft.Extensions.DependencyInjection;
@@ -7,6 +8,7 @@ using System.Text.Json;
 namespace Application.Services;
 
 class TicketService(
+    IBackgroundJobManager backgroundJobManager,
     ITicketRepository ticketRepository,
     IUnitOfWork uow,
     IAuditLogManager auditLogManager,
@@ -14,6 +16,81 @@ class TicketService(
     [FromKeyedServices(Constants.AuditLogJsonSerializationOptionsName)] JsonSerializerOptions auditJsonSerializerOptions)
     : BaseService(auditLogManager, timeProvider, auditJsonSerializerOptions), ITicketService
 {
+    public async Task<IReadOnlyCollection<TicketMessageDto>> AddMessages(
+        IReadOnlyCollection<CreateTicketMessageDto> dtos,
+        long userId,
+        bool isAdmin,
+        CancellationToken cancellationToken = default)
+    {
+        if (dtos.Count == 0)
+        {
+            return [];
+        }
+
+        var ticketIds = dtos
+            .Select(d => d.TicketId)
+            .Distinct()
+            .ToList();
+
+        var idTicketMap = await ticketRepository.GetByIds(
+            ticketIds,
+            cancellationToken: cancellationToken);
+
+        var now = _timeProvider.GetUtcNow();
+        var sender = isAdmin ? TicketMessageSender.Admin : TicketMessageSender.User;
+        var createdMessages = new List<(TicketMessage Message, Guid TicketExternalId)>(dtos.Count);
+        var latestMessageByTicket = new Dictionary<Guid, TicketMessage>();
+
+        int offsetMs = 0;
+        foreach (var dto in dtos)
+        {
+            var ticket = idTicketMap[dto.TicketId];
+            var sequentialTime = now.AddMilliseconds(offsetMs++);
+
+            var message = new TicketMessage(
+                dto.Id,
+                dto.Content.Trim(),
+                sender,
+                ticket,
+                userId: userId)
+            {
+                CreatedAt = sequentialTime,
+                UpdatedAt = sequentialTime
+            };
+
+            ticketRepository.AddMessage(message);
+            ticket.UpdatedAt = sequentialTime;
+
+            createdMessages.Add((message, ticket.ExternalId));
+            latestMessageByTicket[ticket.ExternalId] = message;
+        }
+
+        // Enqueue a single AI job per ticket pointing to the latest message in the batch
+        if (!isAdmin)
+        {
+            foreach (var (ticketExternalId, latestMessage) in latestMessageByTicket)
+            {
+                backgroundJobManager.Enqueue(
+                    new TicketMessageCreated(ticketExternalId, latestMessage.ExternalId),
+                    maxRetries: 3,
+                    sourceId: latestMessage.ExternalId);
+            }
+        }
+
+        await uow.SaveChanges(cancellationToken);
+
+        return [.. createdMessages.Select(x => new TicketMessageDto(
+            x.Message.ExternalId,
+            x.TicketExternalId,
+            x.Message.Content,
+            x.Message.Sender,
+            x.Message.SourceName,
+            userId,
+            x.Message.CreatedAt,
+            x.Message.UpdatedAt,
+            x.Message.IsDeleted))];
+    }
+
     public async Task<IReadOnlyCollection<TicketDto>> Sync(
         TicketSyncDto input,
         long userId,
@@ -25,7 +102,7 @@ class TicketService(
         var conflicts = new List<TicketDto>();
 
         var ids = input.Items
-            .Select(x => x.Id)
+            .Select(x => x.Id) 
             .ToList();
 
         var idTicketMap = await ticketRepository.GetByIds(
@@ -38,7 +115,7 @@ class TicketService(
         {
             if (idTicketMap.TryGetValue(ticketDto.Id, out var ticket))
             {
-                // Non-admins cannot modify tickets that don't belong them
+                // Non-admins cannot modify tickets that don't belong to them
                 if (!isAdmin && ticket.UserId != userId)
                 {
                     // Handle edge cases where a user (e.g., a recently demoted admin) attempts to modify 
