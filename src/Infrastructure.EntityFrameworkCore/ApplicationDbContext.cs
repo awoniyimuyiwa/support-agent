@@ -266,6 +266,12 @@ class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : Ide
             .WithMany()
             .HasForeignKey(t => t.UserId)
             .IsRequired();
+
+            ticket.HasOne(t => t.DocumentCategory)
+            .WithMany()
+            .HasForeignKey(t => t.DocumentCategoryId)
+            .OnDelete(DeleteBehavior.SetNull);
+
         });
 
         modelBuilder.Entity<TicketMessage>(ticketMessage =>

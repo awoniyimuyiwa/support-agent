@@ -20,6 +20,16 @@ class DocumentCategoryRepository(
             .FirstOrDefaultAsync(cancellationToken);
     }
 
+    public async Task<IReadOnlyCollection<DocumentCategoryDto>> GetAll(
+        CancellationToken cancellationToken = default)
+    {
+        var categories = await _context.Set<DocumentCategory>()
+            .ToInternalDto()
+            .ToListAsync(cancellationToken);
+
+        return categories;
+    }
+
     public async Task<IReadOnlyDictionary<string, DocumentCategoryDto>> GetByNames(
         IReadOnlyCollection<string> names,
         CancellationToken cancellationToken = default)

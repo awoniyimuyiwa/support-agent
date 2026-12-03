@@ -29,6 +29,18 @@ public class Ticket : AuditedEntity, IHasConcurrencyStamp
         }
     } = null!;
 
+    public long? DocumentCategoryId { get; set; }
+
+    public DocumentCategory? DocumentCategory
+    {
+        get;
+        set
+        {
+            field = value;
+            DocumentCategoryId = value?.Id;
+        }
+    }
+
     public Ticket() {}
 
     public Ticket(

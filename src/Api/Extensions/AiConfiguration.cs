@@ -5,6 +5,8 @@ using AgentGuard.Core.Builders;
 using AgentGuard.Core.ChatClient;
 using AgentGuard.Pii;
 using Api.AI;
+using Api.AI.Models;
+using Api.AI.Tools;
 using Api.Options;
 using Api.Services;
 using Application.Contracts;
@@ -47,6 +49,7 @@ public static class AiConfiguration
                 sp.GetRequiredKeyedService<OllamaApiClient>(aiOptions.EmbeddingModelName));
 
             // Tools
+            builder.Services.AddScoped<TriageTools>();
             builder.Services.AddScoped<TicketResolutionTools>();
 
             // Chat Clients & Agents
@@ -142,6 +145,42 @@ public static class AiConfiguration
         private IServiceCollection AddSupportAgent(AiOptions aiOptions)
         {
             services.AddScoped<ISupportAgentRunner, SupportAgentRunner>();
+
+            services.AddKeyedScoped<AIAgent>(Constants.TriageAgentName, (sp, _) =>
+            {
+                var chatClient = sp.GetRequiredService<IChatClient>();
+                var tools = sp.GetRequiredService<TriageTools>();
+
+                IList<AITool> agentTools = [
+                    AIFunctionFactory.Create(tools.GetDocumentCategories, name: nameof(tools.GetDocumentCategories)),
+                    AIFunctionFactory.Create(tools.AssignTicketCategory, name: nameof(tools.AssignTicketCategory))
+                ];
+
+                return new ChatClientAgent(
+                    chatClient,
+                    new ChatClientAgentOptions
+                    {
+                        Id = Constants.TriageAgentId,
+                        Name = Constants.TriageAgentName,
+                        Description = "Handles initial triage and ticket assignment logic.",
+                        ChatOptions = new ChatOptions
+                        {
+                            Instructions = """
+                                You are a customer support triage agent.
+                                1. Call GetDocumentCategories first to inspect available categories.
+                                2. Select the single best-matching category and call AssignTicketCategory with the ticket's ExternalId, the category's Id, and an appropriate Priority.
+                                3. Output a concise triage summary stating the assigned category, priority, and whether immediate escalation is needed.
+                                """,
+                            MaxOutputTokens = aiOptions.MaxOutputTokens,
+                            Tools = agentTools,
+                            AdditionalProperties = new()
+                            {
+                                ["AgentId"] = Constants.TriageAgentId
+                            }
+                        }
+                    });
+            });
+
             services.AddKeyedScoped<AIAgent>(Constants.SupportAgentName, (sp, _) =>
             {
                 var chatClient = sp.GetRequiredService<IChatClient>();
@@ -158,19 +197,51 @@ public static class AiConfiguration
                     {
                         Id = Constants.SupportAgentId,
                         Name = Constants.SupportAgentName,
-                        Description = "Handles initial triage and ticket assignment logic.",
+                        Description = "Drafts customer support responses using triaged category context, knowledge base search, and QA revision feedback.",
                         ChatOptions = new ChatOptions
                         {
                             Instructions = """
-                                You are a helpful customer support triage agent.
-                                Always search the knowledge base before answering policy questions.
-                                Update ticket statuses accurately when resolving or escalating issues.
+                                You are a customer support specialist.
+                                Use the triaged category context, always call SearchKnowledgeBase before answering product or policy questions, 
+                                and call UpdateTicketStatus if the ticket is resolved or requires escalation.
+                                If QA feedback is provided (Attempt 2 or 3), revise your response to resolve every point raised while keeping a polite, clear customer-facing tone.
                                 """,
                             MaxOutputTokens = aiOptions.MaxOutputTokens,
                             Tools = agentTools,
                             AdditionalProperties = new()
                             {
                                 ["AgentId"] = Constants.SupportAgentId
+                            }
+                        }
+                    });
+            });
+
+            services.AddKeyedScoped<AIAgent>(Constants.QAAgentName, (sp, _) =>
+            {
+                var chatClient = sp.GetRequiredService<IChatClient>();
+
+                return new ChatClientAgent(
+                    chatClient,
+                    new ChatClientAgentOptions
+                    {
+                        Id = Constants.QAAgentId,
+                        Name = Constants.QAAgentName,
+                        Description = "Verifies proposed customer support responses for accuracy, policy alignment, and completeness before delivery.",
+                        ChatOptions = new ChatOptions
+                        {
+                            Instructions = """
+                                You are a strict quality assurance reviewer for customer support replies.       
+                                Verify that the Support Agent's proposed reply:      
+                                1. Directly answers the customer's question based on the ticket and knowledge base context.       
+                                2. Does not invent policies, URLs, or facts not supported by the context.      
+                                3. Uses a polite, clear tone without leaking internal tool names or system details.       
+                                Respond strictly with the requested JSON schema (isApproved, feedback, revisedReply).
+                                """,
+                            ResponseFormat = ChatResponseFormat.ForJsonSchema<QaVerificationResult>(),
+                            MaxOutputTokens = aiOptions.MaxOutputTokens,
+                            AdditionalProperties = new()
+                            {
+                                ["AgentId"] = Constants.QAAgentId
                             }
                         }
                     });
@@ -214,7 +285,7 @@ public static class AiConfiguration
         if (requestContext is not null)
         {
             if (requestContext.UserId is not null) evalArgs["_userId"] = requestContext.UserId;
-            //if (requestContext.TenantId is not null) evalArgs["_tenantId"] = requestContext.TenantId;
+            if (requestContext.TenantId is not null) evalArgs["_tenantId"] = requestContext.TenantId;
             if (requestContext.Roles is not null) evalArgs["_roles"] = requestContext.Roles;
         }
 

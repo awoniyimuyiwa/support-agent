@@ -90,6 +90,7 @@ class DocumentRepository(
 
     public async Task<IReadOnlyCollection<DocumentChunkDto>> SemanticSearch(
          float[] prompt,
+         long? categoryId = null,
          int maxResults = 5,
          CancellationToken cancellationToken = default)
     {
@@ -103,6 +104,7 @@ class DocumentRepository(
 
         var results = await _context.DocumentChunks
             .AsNoTracking()
+            .WhereIf(categoryId != null, dc => dc.DocumentVersion.Document.DocumentCategoryId == categoryId)
             .Where(dc => dc.Vector != null
                          // The version & parent document IsDeleted checks are injected automatically by EF Core
                          && dc.DocumentVersion.CreatedAt == _context.DocumentVersions

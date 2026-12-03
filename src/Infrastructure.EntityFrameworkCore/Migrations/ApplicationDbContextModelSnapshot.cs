@@ -651,6 +651,9 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("character varying(2000)");
 
+                    b.Property<long?>("DocumentCategoryId")
+                        .HasColumnType("bigint");
+
                     b.Property<Guid>("ExternalId")
                         .HasColumnType("uuid");
 
@@ -677,6 +680,8 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
                         .HasColumnType("bigint");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("DocumentCategoryId");
 
                     b.HasIndex("ExternalId")
                         .IsUnique();
@@ -934,11 +939,18 @@ namespace Infrastructure.EntityFrameworkCore.Migrations
 
             modelBuilder.Entity("Domain.Ticket", b =>
                 {
+                    b.HasOne("Domain.DocumentCategory", "DocumentCategory")
+                        .WithMany()
+                        .HasForeignKey("DocumentCategoryId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("Domain.ApplicationUser", "User")
                         .WithMany()
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+
+                    b.Navigation("DocumentCategory");
 
                     b.Navigation("User");
                 });

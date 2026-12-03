@@ -7,7 +7,10 @@ public interface IDocumentCategoryRepository : IRepository<DocumentCategory>
 {
     Task<DocumentCategoryDto?> Get(
       Expression<Func<DocumentCategory, bool>> expression,
-      CancellationToken cancellationToken = default);
+      CancellationToken cancellationToken = default); 
+
+    Task<IReadOnlyCollection<DocumentCategoryDto>> GetAll(
+        CancellationToken cancellationToken = default);
 
     Task<IReadOnlyDictionary<string, DocumentCategoryDto>> GetByNames(
         IReadOnlyCollection<string> names,

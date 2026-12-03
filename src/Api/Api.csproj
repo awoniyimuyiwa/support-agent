@@ -33,6 +33,7 @@
 		<PackageReference Include="MaxMind.GeoIP2" />
 		<PackageReference Include="Microsoft.AgentGovernance.Extensions.Microsoft.Agents" />
 		<PackageReference Include="Microsoft.Agents.AI" />
+		<PackageReference Include="Microsoft.Agents.AI.Workflows" />
 		<PackageReference Include="Microsoft.AspNetCore.Diagnostics.EntityFrameworkCore" />
 		<PackageReference Include="Microsoft.AspNetCore.OpenApi" />
 		<PackageReference Include="Microsoft.Azure.AppConfiguration.AspNetCore" />

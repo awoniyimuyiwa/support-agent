@@ -12,6 +12,10 @@ public class Constants
 
     public const string GlobalRateLimitPolicyName = "global_rate_limit_policy";
 
+    public const string QAAgentId = "did:mesh:customer-qa-agent-001";
+
+    public const string QAAgentName = "QAAgent";
+
     public const string SecretProtectorPurpose = "VaultedSecrets";
 
     public const string SupportAgentId = "did:mesh:customer-support-agent-001";
@@ -19,6 +23,10 @@ public class Constants
     public const string SupportAgentName = "SupportAgent";
 
     public const string SupportAgentRequestContextKey = "AgentRequestContext";
+
+    public const string TriageAgentId = "did:mesh:customer-triage-agent-001";
+
+    public const string TriageAgentName = "TriageAgent";
 
     public const string TraceIdHeaderName = "Trace-ID";
 

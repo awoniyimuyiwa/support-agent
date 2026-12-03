@@ -3,24 +3,44 @@ metadata:
   name: "ticket-resolution-governance"
 
 policies:
-  # Rule 1: Prevent Privileged Writes from Tainted / Untrusted Inputs
-  - id: "enforce-strict-ticket-modification-trust"
-    description: "Deny ticket updates if the data vector signature originated from untrusted user parameters"
+  # --- Support Agent Policies ---
+  # Rule 1: Allow Support Agent to Update Ticket Status (with Prompt Injection Protection)
+  - id: "allow-support-ticket-status-update"
+    description: "Allow the support agent to update ticket status when resolving or escalating issues"
     target:
       agentId: "did:mesh:customer-support-agent-001"
-      toolName: "UpdateTicketStatus" 
+      toolName: "UpdateTicketStatus"
     condition:
-      # Ring 3 represents untrusted text payloads flagged by AgentGuard
-      expression: "request.args.input.execution_ring > 1" 
-    effect: "Deny"
-    reason: "Access Denied: State-mutation operations cannot consume untrusted input channels directly."
-
+      expression: "request.args.input.execution_ring <= 3"
+    effect: "Allow"
+    
   # Rule 2: Explicitly Allow Semantic Search Access
   - id: "allow-untrusted-knowledge-retrieval"
     description: "Allow the agent to search text datasets using arbitrary query prompts"
     target:
       agentId: "did:mesh:customer-support-agent-001"
-      toolName: "SearchKnowledgeBase" 
+      toolName: "SearchKnowledgeBase"
+    condition:
+      expression: "request.args.input.execution_ring <= 3"
+    effect: "Allow"
+    
+  # --- Triage Agent Policies ---
+  # Rule 3: Allow Triage Agent to Read Active Document Categories
+  - id: "allow-triage-category-lookup"
+    description: "Allow the triage agent to list active document categories for classification"
+    target:
+      agentId: "did:mesh:customer-triage-agent-001"
+      toolName: "GetDocumentCategories"
+    condition:
+      expression: "request.args.input.execution_ring <= 3"
+    effect: "Allow"
+
+  # Rule 4: Allow Triage Agent to Assign Ticket Category & Priority
+  - id: "allow-triage-category-assignment"
+    description: "Allow the triage agent to assign a document category and priority to a ticket"
+    target:
+      agentId: "did:mesh:customer-triage-agent-001"
+      toolName: "AssignTicketCategory"
     condition:
       expression: "request.args.input.execution_ring <= 3"
     effect: "Allow"

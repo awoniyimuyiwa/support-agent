@@ -3,6 +3,9 @@
 @attribute [Authorize]
 @layout MainLayout
 
+@using Microsoft.AspNetCore.Authorization
+@using Web.Client.Components
+
 <CustomPageTitle Value="My Ticket Messages" />
 
 <TicketConversation TicketId="TicketId" IsAdmin="false" BackHref="/tickets" />

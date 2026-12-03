@@ -25,6 +25,7 @@ public interface IDocumentRepository : IRepository<Document>
 
     Task<IReadOnlyCollection<DocumentChunkDto>> SemanticSearch(
         float[] prompt,
+        long? categoryId = null,
         int maxResults = 5,
         CancellationToken cancellationToken = default);
 

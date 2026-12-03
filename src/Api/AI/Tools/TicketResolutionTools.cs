@@ -4,7 +4,7 @@ using Domain.Shared;
 using System.ComponentModel;
 using System.Text;
 
-namespace Api.AI;
+namespace Api.AI.Tools;
 
 public class TicketResolutionTools(
     IDocumentRepository documentRepository,
@@ -41,6 +41,11 @@ public class TicketResolutionTools(
         if (ticket.Status == newStatus)
         {
             return $"Ticket {externalId} is already in status {newStatus}.";
+        }
+
+        if (newStatus == TicketStatus.Closed)
+        {
+            return "Tickets can only be closed by an administrator or customer.";
         }
 
         var previousStatus = ticket.Status;
@@ -87,18 +92,24 @@ public class TicketResolutionTools(
 
     [Description("Searches internal policy and product support documentation using semantic keyword phrases.")]
     public async Task<string> SearchKnowledgeBase(
-        [Description("A semantic keyword phrase or question to search in the internal knowledge base.")] string searchTopic,
+        [Description("The external GUID of the support ticket.")] Guid externalId,
+        [Description("The search query describing the customer's question or issue.")] string query,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(searchTopic))
+        if (string.IsNullOrWhiteSpace(query))
         {
-            return "Please provide a non-empty search topic.";
+            return "Please provide a non-empty search query.";
         }
 
-        var embeddings = await embeddingService.GenerateEmbeddings([searchTopic], cancellationToken);
+        var ticket = await ticketRepository.Find(
+            t => t.ExternalId == externalId,
+            cancellationToken: cancellationToken);
+
+        var categoryId = ticket?.DocumentCategoryId;
+        var embeddings = await embeddingService.GenerateEmbeddings([query], cancellationToken);
         if (embeddings.Count == 0 || embeddings[0].Length == 0)
         {
-            return "Unable to generate search embedding for the provided topic.";
+            return "Unable to generate search embedding for the provided query.";
         }
 
         const int k = 5;
@@ -106,12 +117,23 @@ public class TicketResolutionTools(
         // Retrieve top-k semantic hits; expanding each with +/-1 neighbors bounds the final context between k and (3 * k) chunks
         var topMatches = await documentRepository.SemanticSearch(
             embeddings[0],
-            maxResults: k,
-            cancellationToken: cancellationToken);
+            categoryId,
+            k,
+            cancellationToken);
 
+        // Fallback to global search if the triaged category had no indexed documents yet
+        if (topMatches.Count == 0 && categoryId.HasValue)
+        {
+            topMatches = await documentRepository.SemanticSearch(
+                embeddings[0],
+                categoryId: null,
+                k,
+                cancellationToken);
+        }
+    
         if (topMatches.Count == 0)
         {
-            return "No relevant documentation was found in the knowledge base for that topic.";
+            return "No relevant documentation was found in the knowledge base for that query.";
         }
 
         // Expand each matched chunk with its immediate Index - 1 and Index + 1 neighbors
