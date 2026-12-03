@@ -1,0 +1,12 @@
+﻿@page "/tickets/{TicketId:guid}/messages"
+@rendermode InteractiveAuto
+@attribute [Authorize]
+@layout MainLayout
+
+<CustomPageTitle Value="My Ticket Messages" />
+
+<TicketConversation TicketId="TicketId" IsAdmin="false" BackHref="/tickets" />
+
+@code {
+    [Parameter] public Guid TicketId { get; set; }
+}

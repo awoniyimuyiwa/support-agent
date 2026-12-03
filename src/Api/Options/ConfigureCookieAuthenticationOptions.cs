@@ -1,5 +1,4 @@
-﻿using Api.Contracts;
-using Microsoft.AspNetCore.Authentication.Cookies;
+﻿using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.Options;
 
 namespace Api.Options;
@@ -13,7 +12,7 @@ public class ConfigureCookieAuthenticationOptions(
         string? name,
         CookieAuthenticationOptions options)
     {
-        options.Cookie.Name = Api.Contracts.Constants.AuthCookieName;
+        options.Cookie.Name = Contracts.Constants.AuthCookieName;
 
         options.Cookie.Path = "/";
 
@@ -26,6 +25,30 @@ public class ConfigureCookieAuthenticationOptions(
         options.ExpireTimeSpan = securityOptions.Value.CookieTimeout;
 
         options.SessionStore = sessionStore;
+
+        options.Events.OnRedirectToLogin = context =>
+        {
+            if (context.Request.Path.StartsWithSegments("/api")
+                || context.Request.Path.StartsWithSegments("/hubs"))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return Task.CompletedTask;
+            }
+            context.Response.Redirect(context.RedirectUri);
+            return Task.CompletedTask;
+        };
+
+        options.Events.OnRedirectToAccessDenied = context =>
+        {
+            if (context.Request.Path.StartsWithSegments("/api")
+                || context.Request.Path.StartsWithSegments("/hubs"))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return Task.CompletedTask;
+            }
+            context.Response.Redirect(context.RedirectUri);
+            return Task.CompletedTask;
+        };
 
         // Fires when the user explicitly logs out or the session is invalidated.
         options.Events.OnSigningOut = context =>

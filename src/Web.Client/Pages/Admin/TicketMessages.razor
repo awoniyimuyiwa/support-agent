@@ -1,0 +1,12 @@
+﻿@page "/admin/tickets/{TicketId:guid}/messages"
+@rendermode InteractiveAuto
+@attribute [Authorize(Roles = Domain.Shared.Constants.AdminRoleName)]
+@layout MainLayout
+
+<CustomPageTitle Value="Ticket Messages" />
+
+<TicketConversation TicketId="TicketId" IsAdmin="true" BackHref="/admin/tickets" />
+
+@code {
+    [Parameter] public Guid TicketId { get; set; }
+}

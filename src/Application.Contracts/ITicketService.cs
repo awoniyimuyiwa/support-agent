@@ -47,4 +47,5 @@ public record TicketSyncDto(
 public record CreateTicketMessageDto(
     Guid Id,
     Guid TicketId,
-    string Content);
+    string Content,
+    DateTimeOffset CreatedAt);

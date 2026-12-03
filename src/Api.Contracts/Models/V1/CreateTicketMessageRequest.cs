@@ -14,4 +14,5 @@ public record CreateTicketMessageRequest(
 public record CreateTicketMessageRequestItem(
     [RequiredNotDefault] Guid Id,
     [RequiredNotDefault] Guid TicketId,
-    [Required, MaxLength(Domain.Shared.Constants.MessageMaxLength)] string Content);
+    [Required, MaxLength(Domain.Shared.Constants.MessageMaxLength)] string Content,
+    [RequiredNotDefault] DateTimeOffset CreatedAt);

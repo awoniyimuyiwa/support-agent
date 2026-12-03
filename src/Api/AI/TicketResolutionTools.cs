@@ -9,8 +9,9 @@ namespace Api.AI;
 public class TicketResolutionTools(
     IDocumentRepository documentRepository,
     IEmbeddingService embeddingService,
-    ILogger<TicketResolutionTools> logger,
     ITicketRepository ticketRepository,
+    ITicketEventBroadcaster broadcaster,
+    TimeProvider timeProvider,
     IUnitOfWork unitOfWork)
 {
     /// <summary>
@@ -20,20 +21,13 @@ public class TicketResolutionTools(
     /// When invoking the support agent from a background job handler, format the prompt context as
     /// <c>Ticket ExternalId: {ticket.ExternalId}</c> so the model maps the value directly to <paramref name="externalId"/> without ambiguity.
     /// </remarks>
-    [Description("Updates the status of a customer ticket with the provided resolution notes.")]
+    [Description("Updates the status of a support ticket (e.g., InProgress, Resolved, Escalated).")]
     public async Task<string> UpdateTicketStatus(
-        [Description("The unique GUID identifier (ExternalId) of the ticket to update.")] Guid externalId,
-        [Description("The target ticket status: Open, InProgress, Resolved, Closed, or Escalated.")] string status,
-        [Description("Resolution or escalation notes explaining why the ticket status was updated.")] string statusResolution,
-        CancellationToken cancellationToken = default)
+         [Description("The external GUID of the ticket to update.")] Guid externalId,
+         [Description("The new status for the ticket.")] TicketStatus newStatus,
+         [Description("Brief reason explaining why the ticket status was updated.")] string reason,
+         CancellationToken cancellationToken = default)
     {
-        if (int.TryParse(status, out _) ||
-            !Enum.TryParse<TicketStatus>(status, ignoreCase: true, out var parsedStatus) ||
-            !Enum.IsDefined(parsedStatus))
-        {
-            return $"Invalid ticket status '{status}'. Valid statuses are: {string.Join(", ", Enum.GetNames<TicketStatus>())}.";
-        }
-
         var ticket = await ticketRepository.Find(
             t => t.ExternalId == externalId,
             forUpdate: true,
@@ -44,20 +38,51 @@ public class TicketResolutionTools(
             return $"Ticket {externalId} was not found.";
         }
 
-        ticket.Status = parsedStatus;
+        if (ticket.Status == newStatus)
+        {
+            return $"Ticket {externalId} is already in status {newStatus}.";
+        }
+
+        var previousStatus = ticket.Status;
+        var now = timeProvider.GetUtcNow();
+
+        ticket.Status = newStatus;
+        ticket.UpdatedAt = now;
+
+        // Persist an admin-visible System timeline entry for auditability
+        var systemMessage = new TicketMessage(
+            Guid.NewGuid(),
+            $"Status changed from {previousStatus} to {newStatus}: {reason.Trim()}",
+            TicketMessageSender.System,
+            ticket,
+            sourceName: Constants.SupportAgentName)
+        {
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        ticketRepository.AddMessage(systemMessage);
 
         await unitOfWork.SaveChanges(cancellationToken);
 
-        if (logger.IsEnabled(LogLevel.Information))
-        {
-            logger.LogInformation(
-                "Updated Ticket {TicketId} to status '{Status}'. Resolution notes: {ResolutionNotes}",
-                externalId,
-                parsedStatus,
-                statusResolution);
-        }
+        // Push live status & admin system trace updates over SignalR
+        await broadcaster.BroadcastTicketStatusUpdated(
+            new TicketStatusUpdatedEventDto(ticket.ExternalId, newStatus, now),
+            cancellationToken);
 
-        return $"Ticket {externalId} status successfully updated to '{parsedStatus}'.";
+        await broadcaster.BroadcastMessagePersisted(
+            new TicketMessagePersistedEventDto(new TicketMessageDto(
+                systemMessage.ExternalId,
+                ticket.ExternalId,
+                systemMessage.Content,
+                systemMessage.Sender,
+                systemMessage.SourceName,
+                UserId:null,
+                systemMessage.CreatedAt,
+                systemMessage.UpdatedAt,
+                systemMessage.IsDeleted)),
+            cancellationToken);
+
+        return $"Ticket {externalId} status successfully updated to {newStatus}.";
     }
 
     [Description("Searches internal policy and product support documentation using semantic keyword phrases.")]

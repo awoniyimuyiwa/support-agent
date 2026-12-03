@@ -159,22 +159,30 @@
                                     </td>
                                 }
                                 <td class="pe-4 text-end text-nowrap">
-                                    <!-- Mutation Guard Rule Locks: Admins skip constraints; standard users can mutate only if Open -->
-                                    @if (_isAdmin || ticket.Status == TicketStatus.Open)
-                                    {
-                                        <div class="d-inline-flex align-items-center gap-1">
-                                            <button type="button" class="btn btn-outline-secondary btn-sm border-0" @onclick="() => OpenEditModal(ticket)" title="Edit">
-                                                <span class="bi @(!string.IsNullOrWhiteSpace(ticket.SerializedErrors) ? "bi-exclamation-circle-fill text-danger" : "bi-pencil-square")"></span>
-                                            </button>
-                                            <button type="button" class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(ticket)" title="Delete">
-                                                <span class="bi bi-trash3"></span>
-                                            </button>
-                                        </div>
-                                    }
-                                    else
-                                    {
-                                        <span class="text-muted small px-2 fst-italic"><span class="bi bi-lock-fill me-1"></span>Locked</span>
-                                    }
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        <!-- Mutation Guard Rule Locks: Admins skip constraints; standard users can mutate only if Open -->
+                                        @if (_isAdmin || ticket.Status == TicketStatus.Open)
+                                        {
+                                            <div class="d-inline-flex align-items-center gap-1">
+                                                <button type="button" class="btn btn-outline-secondary btn-sm border-0" @onclick="() => OpenEditModal(ticket)" title="Edit">
+                                                    <span class="bi @(!string.IsNullOrWhiteSpace(ticket.SerializedErrors) ? "bi-exclamation-circle-fill text-danger" : "bi-pencil-square")"></span>
+                                                </button>
+                                                <a class="btn btn-outline-secondary btn-sm border-0" href="@(_isAdmin ? $"/admin/tickets/{ticket.Id}/messages" : $"/tickets/{ticket.Id}/messages")" title="Messages">
+                                                    <span class="bi bi-git"></span>
+                                                </a>
+                                                <button type="button" class="btn btn-outline-danger btn-sm border-0" @onclick="() => PromptDelete(ticket)" title="Delete">
+                                                    <span class="bi bi-trash3"></span>
+                                                </button>
+                                            </div>
+                                        }
+                                        else
+                                        {
+                                            <span class="text-muted small px-2 fst-italic"><span class="bi bi-lock-fill me-1"></span>Locked</span>
+                                            <a class="btn btn-outline-secondary btn-sm border-0" href="tickets/@ticket.Id/messages" title="Messages">
+                                                <span class="bi bi-git"></span>
+                                            </a>
+                                        }
+                                    </div>                                                                    
                                 </td>
                             </tr>
 

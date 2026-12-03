@@ -1,11 +1,4 @@
-using AgentGovernance;
-using AgentGovernance.Hypervisor;
-using AgentGovernance.Policy;
-using AgentGuard.Core.Builders;
-using AgentGuard.Core.ChatClient;
-using AgentGuard.Pii;
 using Api;
-using Api.AI;
 using Api.Attributes;
 using Api.BackgroundServices;
 using Api.Contracts.Extensions;
@@ -14,6 +7,7 @@ using Api.Controllers.V1;
 using Api.Conventions;
 using Api.Extensions;
 using Api.Filters;
+using Api.Hubs;
 using Api.Middlewares;
 using Api.OpenApi;
 using Api.Options;
@@ -38,7 +32,6 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.StackExchangeRedis;
-using OllamaSharp;
 using Polly;
 using Polly.Retry;
 using Polly.Timeout;
@@ -412,6 +405,9 @@ builder.Services.AddIdentityApiEndpoints<ApplicationUser>(options =>
 }).AddRoles<ApplicationRole>()    
 .AddCustomEntityFrameworkStores();
 
+builder.Services.AddSignalR();
+builder.Services.AddSingleton<ITicketEventBroadcaster, SignalRTicketEventBroadcaster>();
+
 // Add the database developer page exception filter service
 if (builder.Environment.IsDevelopment())
 {
@@ -593,6 +589,9 @@ app.Use(async (context, next) =>
 });
 
 app.UseAuthorization();
+
+app.MapHub<TicketHub>("/api/hubs/tickets");
+
 app.UseRateLimiter();
 
 app.UseMiddleware<RateLimitHeadersMiddleware>() // Add rate limit headers to successful requests for UI frameworks

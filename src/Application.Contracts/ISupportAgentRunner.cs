@@ -20,9 +20,10 @@ public record SupportAgentExecutionRequestDto(
     IReadOnlyList<SupportAgentMessageInputDto> ConversationHistory,
     string UserId,
     string TenantId,
-    IReadOnlyList<string> Roles); 
+    IReadOnlyList<string> Roles);
 
-public record SupportAgentExecutionResultDto( 
+public record SupportAgentExecutionResultDto(
+    Guid ReplyMessageId,
     string FinalReply,
     string SourceName,
     IReadOnlyList<SupportAgentTraceEntryDto> InternalTraces);

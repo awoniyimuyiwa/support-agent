@@ -1,4 +1,3 @@
-using Api.Contracts;
 using Api.Contracts.Models.V1;
 using System.Net.Http.Json;
 using Web.Client.Models;
@@ -27,6 +26,30 @@ public class ApiClient(HttpClient httpClient)
         Guid idempotencyKey,
         CancellationToken cancellationToken = default) => PostBatch(
             "v1/admin/document-versions/upload-urls",
+            batch,
+            idempotencyKey,
+            cancellationToken);
+
+    /// <summary>
+    /// Creates a batch of customer ticket messages
+    /// </summary>
+    public Task<HttpResponseMessage> CreateTicketMessages(
+        CreateTicketMessageRequest batch,
+        Guid idempotencyKey,
+        CancellationToken cancellationToken = default) => PostBatch(
+            "v1/tickets/messages",
+            batch,
+            idempotencyKey,
+            cancellationToken);
+
+    /// <summary>
+    /// Creates a batch of support administrator ticket replies
+    /// </summary>
+    public Task<HttpResponseMessage> CreateAdminTicketMessages(
+        CreateTicketMessageRequest batch,
+        Guid idempotencyKey,
+        CancellationToken cancellationToken = default) => PostBatch(
+            "v1/admin/tickets/messages",
             batch,
             idempotencyKey,
             cancellationToken);
@@ -132,6 +155,30 @@ public class ApiClient(HttpClient httpClient)
             token);
 
     /// <summary>
+    /// Fetches message updates for tickets that belong to the user
+    /// </summary>
+    public Task<HttpResponseMessage> StreamTicketMessageDeltas(
+        string? next,
+        Guid? ticketId = null,
+        CancellationToken token = default) => StreamMessageDeltas(
+            "v1/tickets/messages",
+            next,
+            ticketId,
+            token);
+
+    /// <summary>
+    /// Fetches all ticket message updates including internal agent and tool traces
+    /// </summary>
+    public Task<HttpResponseMessage> StreamAllTicketMessageDeltas(
+        string? next,
+        Guid? ticketId = null,
+        CancellationToken token = default) => StreamMessageDeltas(
+            "v1/admin/tickets/messages",
+            next,
+            ticketId,
+            token);
+
+    /// <summary>
     /// Syncs documents
     /// </summary>
     public Task<HttpResponseMessage> SyncDocuments(
@@ -222,6 +269,27 @@ public class ApiClient(HttpClient httpClient)
         if (!string.IsNullOrWhiteSpace(next))
         {
             // Escape the encrypted string safely to prevent special base64 characters (+, /, =) from breaking URL parsing
+            url += $"&next={Uri.EscapeDataString(next)}";
+        }
+
+        return await httpClient.GetAsync(url, token);
+    }
+
+    private async Task<HttpResponseMessage> StreamMessageDeltas(
+        string path,
+        string? next,
+        Guid? ticketId,
+        CancellationToken token)
+    {
+        var url = $"{path}/stream-deltas?pageSize={Domain.Shared.Constants.MaxPageSize}";
+
+        if (ticketId.HasValue)
+        {
+            url += $"&ticketId={ticketId.Value}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(next))
+        {
             url += $"&next={Uri.EscapeDataString(next)}";
         }
 

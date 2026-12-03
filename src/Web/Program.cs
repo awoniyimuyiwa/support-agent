@@ -1,12 +1,11 @@
-using Api.Contracts;
 using Api.Contracts.Options;
 using Azure.Core;
 using Azure.Identity;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.OutputCaching.StackExchangeRedis;
 using Microsoft.EntityFrameworkCore;
-using Polly;
 using ServiceDefaults;
 using SqliteWasmHelper;
 using Web.Auth;
@@ -228,6 +227,21 @@ builder.Services.AddRazorComponents()
      });
 
 builder.Services.AddScoped<SyncStateProvider>();
+
+builder.Services.AddScoped(sp =>
+{
+    var navigationManager = sp.GetRequiredService<NavigationManager>();
+    var httpContextAccessor = sp.GetRequiredService<IHttpContextAccessor>();
+
+    // In Interactive Server mode, connect directly to the backend API (or BFF BaseUri) and attach the user's auth cookie
+    var baseAddress = apiAddress ?? navigationManager.BaseUri;
+    var hubUri = new Uri(
+        baseAddress.EndsWith('/') ? $"{baseAddress}api/hubs/tickets" : $"{baseAddress}/api/hubs/tickets");
+
+    var cookieHeader = httpContextAccessor.HttpContext?.Request.Headers.Cookie.ToString();
+
+    return new TicketHubClient(hubUri, cookieHeader);
+});
 
 // Register dummy service implementations to support safe server-side pre-rendering
 builder.Services.AddDbContextFactory<ApplicationDbContext>(options =>

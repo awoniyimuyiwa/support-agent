@@ -1,0 +1,484 @@
+﻿@using Api.Contracts.Models.V1
+@using Domain.Shared
+@using Microsoft.EntityFrameworkCore
+@using SqliteWasmHelper
+@using Web.Client.Data
+@using Web.Client.Services
+
+@inject ISqliteWasmDbContextFactory<ApplicationDbContext> DbFactory
+@inject TicketHubClient HubClient
+@inject IJSRuntime JS
+@inject SyncService SyncService
+@inject SyncStateProvider SyncState
+@inject TimeProvider TimeProvider
+
+@implements IAsyncDisposable
+
+<div class="p-4 animate-fade-in">
+    <PageHeader Title="@(_ticket?.Title ?? "Ticket Conversation")"
+                Subtitle="@(_ticket is not null ? $"#{_ticket.Id.ToString()[..8]} • Created {_ticket.CreatedAt.ToLocalTime():g}" : "Loading ticket...")"
+                IconClass="bi-chat-dots fs-3">
+        <ActionContent>
+            <div class="d-flex align-items-center gap-2">
+                @if (_ticket is not null)
+                {
+                    <TicketPriorityBadge Priority="_ticket.Priority" />
+                    <TicketStatusBadge Status="_ticket.Status" />
+                }
+                <a href="@BackHref" class="btn btn-outline-secondary d-flex align-items-center gap-2 fw-semibold">
+                    <span class="bi bi-arrow-left"></span>
+                    <span>Back</span>
+                </a>
+            </div>
+        </ActionContent>
+    </PageHeader>
+
+    @if (_ticket is null && !_isLoading)
+    {
+        <div class="card border-0 shadow-sm p-5 text-center text-muted">
+            <span class="bi bi-exclamation-circle fs-1 d-block mb-2 text-secondary opacity-50"></span>
+            <span class="fw-semibold d-block">Ticket not found locally.</span>
+            <span class="small">Try syncing while online or return to the ticket list.</span>
+        </div>
+    }
+    else
+    {
+        @if (_ticket is not null)
+        {
+            <!-- Ticket Summary Banner -->
+            <div class="card border-0 shadow-sm p-3 mb-4 bg-light">
+                <div class="d-flex justify-content-between align-items-start gap-3">
+                    <div>
+                        <div class="small fw-bold text-secondary text-uppercase mb-1">Issue Description</div>
+                        <p class="mb-0 text-dark">@_ticket.Description</p>
+                    </div>
+                    @if (IsAdmin)
+                    {
+                        <div class="form-check form-switch flex-shrink-0">
+                            <input class="form-check-input" type="checkbox" id="toggleTraces" @bind="_showInternalTraces" />
+                            <label class="form-check-label small fw-semibold text-secondary" for="toggleTraces">
+                                Show AI Traces
+                            </label>
+                        </div>
+                    }
+                </div>
+            </div>
+        }
+
+        <!-- Messages Timeline -->
+        <div class="card border-0 shadow-sm mb-3">
+            <div @ref="_messagesContainer" class="card-body p-4 d-flex flex-column gap-3" style="max-height: 60vh; overflow-y: auto;">
+                @if (VisibleMessages.Count == 0 && _streamingReply is null)
+                {
+                    <div class="text-center p-5 text-muted">
+                        <span class="bi bi-chat-square-text fs-1 d-block mb-2 text-secondary opacity-50"></span>
+                        <span class="fw-semibold d-block">No messages yet.</span>
+                        <span class="small">Send a message below to start the conversation.</span>
+                    </div>
+                }
+                else
+                {
+                    @foreach (var msg in VisibleMessages)
+                    {
+                        var isOwnBubble = (!IsAdmin && msg.Sender == TicketMessageSender.User)
+                                          || (IsAdmin && msg.Sender == TicketMessageSender.Admin);
+                        var isInternalTrace = msg.Sender is TicketMessageSender.InternalAgent
+                                              or TicketMessageSender.InternalTool
+                                              or TicketMessageSender.System;
+
+                        if (isInternalTrace)
+                        {
+                            @* Key by message ID so Blazor preserves DOM state and avoids re-triggering animations when messages are dismissed or traces are toggled *@
+                            @* Blazor maps each rendered DOM element directly to msg.Id, so dismissing a message or toggling traces only adds/removes the exact affected DOM nodes without touching existing bubbles *@
+                            <div @key="msg.Id" class="border rounded bg-light p-2 px-3 small font-monospace text-secondary">
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="fw-bold text-uppercase">
+                                        <span class="bi bi-cpu me-1"></span>@(msg.SourceName ?? msg.Sender.ToString())
+                                    </span>
+                                    <span>@msg.CreatedAt.ToLocalTime().ToString("t")</span>
+                                </div>
+                                <div class="text-break" style="white-space: pre-wrap;">@msg.Content</div>
+                            </div>
+                        }
+                        else
+                        {
+                            var hasSyncError = !string.IsNullOrWhiteSpace(msg.SerializedErrors);
+
+                            <div @key="msg.Id" class="d-flex flex-column @(isOwnBubble ? "align-items-end" : "align-items-start")">
+                                <div class="small text-muted mb-1 px-1 d-flex align-items-center gap-1 flex-wrap">
+                                    <span class="fw-semibold">@GetSenderLabel(msg)</span>
+                                    <span>•</span>
+                                    <span>@msg.CreatedAt.ToLocalTime().ToString("g")</span>
+                                    @if (hasSyncError)
+                                    {
+                                        <span class="badge bg-danger text-white ms-1" title="Message rejected by server">
+                                            <span class="bi bi-exclamation-triangle-fill me-1"></span>Failed to send
+                                        </span>
+                                        <button type="button"
+                                                class="btn btn-link btn-sm text-danger p-0 ms-1 text-decoration-none fw-semibold"
+                                                title="Dismiss failed message"
+                                                @onclick="() => DismissFailedMessage(msg.Id)">
+                                            <span class="bi bi-x-circle me-1"></span>Dismiss
+                                        </button>
+                                    }
+                                    else if (msg.SyncStatus == SyncStatus.PendingInsert)
+                                    {
+                                        <span class="badge bg-info text-dark border ms-1">
+                                            <span class="spinner-border spinner-border-sm me-1" style="width: 0.65rem; height: 0.65rem;"></span>Queued
+                                        </span>
+                                    }
+                                </div>
+                                <div class="p-3 rounded-3 shadow-sm @(hasSyncError ? "bg-danger-subtle text-dark border border-danger" : isOwnBubble ? "bg-primary text-white" : "bg-light text-dark border")"
+                                     style="max-width: 75%; white-space: pre-wrap;">
+                                    @msg.Content
+                                </div>
+                            </div>
+                        }
+                    }
+
+                    @if (_streamingReply is not null)
+                    {
+                        <div @key="_streamingReply.MessageId" class="d-flex flex-column align-items-start animate-fade-in">
+                            <div class="small text-muted mb-1 px-1">
+                                <span class="fw-semibold">@(_streamingReply.SourceName ?? "Support Agent")</span>
+                                <span class="badge bg-secondary-subtle text-secondary ms-1">Typing...</span>
+                            </div>
+                            <div class="p-3 rounded-3 shadow-sm bg-light text-dark border"
+                                 style="max-width: 75%; white-space: pre-wrap;">
+                                @_streamingReply.Text<span class="opacity-50">▍</span>
+                            </div>
+                        </div>
+                    }
+                }
+            </div>
+
+            <!-- Composer Footer -->
+            <div class="card-footer bg-white border-top p-3">
+                @if (_ticket?.Status == TicketStatus.Closed)
+                {
+                    <div class="alert alert-secondary mb-0 py-2 small d-flex align-items-center gap-2">
+                        <span class="bi bi-lock-fill"></span>
+                        <span>This ticket is closed. New messages cannot be posted.</span>
+                    </div>
+                }
+                else
+                {
+                    <EditForm Model="_composer" OnValidSubmit="SendMessage">
+                        <div class="input-group">
+                            <textarea @ref="_composerInput"
+                                      class="form-control"
+                                      rows="2"
+                                      placeholder="Write a message... (Enter to send, Shift+Enter for new line)"
+                                      @bind="_composer.Content"
+                                      @bind:event="oninput"
+                                      disabled="@_isSending"></textarea>
+                            <button type="submit"
+                                    class="btn btn-primary px-4 fw-semibold d-flex align-items-center gap-2"
+                                    disabled="@(_isSending || string.IsNullOrWhiteSpace(_composer.Content))">
+                                <span class="bi bi-send"></span>
+                                <span>Send</span>
+                            </button>
+                        </div>
+                    </EditForm>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public Guid TicketId { get; set; }
+    [Parameter] public bool IsAdmin { get; set; }
+    [Parameter] public string BackHref { get; set; } = "/tickets";
+
+    private Ticket? _ticket;
+    private List<TicketMessage> _messages = [];
+    private StreamingBubble? _streamingReply;
+    private ComposerModel _composer = new();
+    private bool _isLoading = true;
+    private bool _isSending;
+    private bool _showInternalTraces = true;
+    private bool _hubJoined;
+
+    private ElementReference _messagesContainer;
+    private IJSObjectReference? _scrollModule;
+    private bool _shouldScrollToBottom;
+    private bool _forceScrollToBottom;
+
+    private ElementReference _composerInput;
+    private DotNetObjectReference<TicketConversation>? _dotNetRef;
+
+    private IReadOnlyList<TicketMessage> VisibleMessages =>
+        IsAdmin && _showInternalTraces
+        ? _messages : [.. _messages.Where(m => m.Sender is TicketMessageSender.User
+            or TicketMessageSender.Assistant
+            or TicketMessageSender.Admin)];
+
+    public async ValueTask DisposeAsync()
+    {
+        _dotNetRef?.Dispose();
+        SyncState.OnSyncCompleted -= HandleSyncCompleted;
+        HubClient.OnMessageChunkReceived -= HandleMessageChunk;
+        HubClient.OnMessagePersistedReceived -= HandleMessagePersisted;
+        HubClient.OnTicketStatusUpdatedReceived -= HandleTicketStatusUpdated;
+
+        if (_hubJoined)
+        {
+            try
+            {
+                await HubClient.Leave(TicketId);
+            }
+            catch
+            {
+                // Ignore disconnect errors during component disposal
+            }
+        }
+
+        if (_scrollModule is not null)
+        {
+            try
+            {
+                await _scrollModule.DisposeAsync();
+            }
+            catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    [JSInvokable]
+    public async Task SubmitFromEnter()
+    {
+        if (_isSending || string.IsNullOrWhiteSpace(_composer.Content))
+        {
+            return;
+        }
+
+        await SendMessage();
+        StateHasChanged();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _scrollModule = await JS.InvokeAsync<IJSObjectReference>(
+                "import",
+                "./Components/TicketConversation.razor.js");
+
+            _dotNetRef = DotNetObjectReference.Create(this);
+            await _scrollModule.InvokeVoidAsync("attachEnterToSend", _composerInput, _dotNetRef);
+
+            SyncState.OnSyncCompleted += HandleSyncCompleted;
+            HubClient.OnMessageChunkReceived += HandleMessageChunk;
+            HubClient.OnMessagePersistedReceived += HandleMessagePersisted;
+            HubClient.OnTicketStatusUpdatedReceived += HandleTicketStatusUpdated;
+
+            _shouldScrollToBottom = true;
+            _forceScrollToBottom = true;
+
+            try
+            {
+                await HubClient.Join(TicketId);
+                _hubJoined = true;
+            }
+            catch
+            {
+                // Offline or transient network issue; offline SQLite + SyncService still works
+            }
+        }
+
+        if (_shouldScrollToBottom && _scrollModule is not null)
+        {
+            var force = _forceScrollToBottom;
+            _shouldScrollToBottom = false;
+            _forceScrollToBottom = false;
+
+            try
+            {
+                await _scrollModule.InvokeVoidAsync("scrollToBottom", _messagesContainer, force);
+            }
+            catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or ObjectDisposedException)
+            {
+                // Safe to ignore on tab close or navigation
+            }
+        }
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        _shouldScrollToBottom = true; 
+        _forceScrollToBottom = true;
+        await Load();
+    }
+
+    private async Task DismissFailedMessage(Guid messageId)
+    {
+        using var context = await DbFactory.CreateDbContextAsync();
+
+        var failedMessage = await context.TicketMessages
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(m => m.Id == messageId && !string.IsNullOrWhiteSpace(m.SerializedErrors));
+
+        if (failedMessage is not null)
+        {
+            context.TicketMessages.Remove(failedMessage);
+            await context.SaveChangesAsync();
+        }
+
+        _messages.RemoveAll(m => m.Id == messageId);
+    }
+
+
+    private async Task HandleSyncCompleted()
+    {
+        await Load();
+
+        // Marshal to the UI dispatcher thread
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task Load()
+    {
+        _isLoading = true;
+
+        using var context = await DbFactory.CreateDbContextAsync();
+
+        _ticket = await context.Tickets
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(t => t.Id == TicketId);
+
+        _messages = await context.TicketMessages
+                    .AsNoTracking()
+                    .Where(m => m.TicketId == TicketId)
+                    .OrderBy(m => m.CreatedAt)
+                    .ToListAsync();
+
+        _isLoading = false;
+    }
+
+    private async Task SendMessage()
+    {
+        var trimmed = _composer.Content?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)
+            || _ticket is null
+            || _ticket.Status == TicketStatus.Closed)
+        {
+            return;
+        }
+
+        _isSending = true;
+
+        try
+        {
+            var now = TimeProvider.GetUtcNow().UtcDateTime;
+
+            var newMessage = new TicketMessage
+            {
+                Id = Guid.NewGuid(),
+                TicketId = TicketId,
+                Content = trimmed,
+                Sender = IsAdmin ? TicketMessageSender.Admin : TicketMessageSender.User,
+                CreatedAt = now,
+                UpdatedAt = now,
+                SyncStatus = SyncStatus.PendingInsert,
+                LocalConcurrencyStamp = Guid.NewGuid().ToString()
+            };
+
+            using (var context = await DbFactory.CreateDbContextAsync())
+            {
+                context.TicketMessages.Add(newMessage);
+                await context.SaveChangesAsync();
+            }
+
+            _messages.Add(newMessage);
+            _composer = new ComposerModel();
+
+            _shouldScrollToBottom = true;
+            _forceScrollToBottom = true;
+
+            // Trigger background sync immediately
+            await SyncState.RequestSync();
+        }
+        finally
+        {
+            _isSending = false;
+        }
+    }
+
+    private void HandleMessageChunk(TicketMessageChunkEvent chunk)
+    {
+        if (chunk.TicketId != TicketId
+            || chunk.Sender != TicketMessageSender.Assistant)
+        {
+            return;
+        }
+
+        // SignalR fires callbacks on a background thread pool thread; marshal state updates onto Blazor's UI synchronization context
+        _ = InvokeAsync(() =>
+        {
+            if (_streamingReply is null || _streamingReply.MessageId != chunk.MessageId)
+            {
+                _streamingReply = new StreamingBubble(chunk.MessageId, chunk.SourceName, chunk.TextDelta);
+            }
+            else
+            {
+                _streamingReply = _streamingReply with { Text = _streamingReply.Text + chunk.TextDelta };
+            }
+            _shouldScrollToBottom = true;
+            StateHasChanged();
+        });
+    }
+
+    private void HandleMessagePersisted(TicketMessageSyncItem item)
+    {
+        if (item.TicketId != TicketId)
+        {
+            return;
+        }
+
+        _ = InvokeAsync(async () =>
+        {
+            await SyncService.UpsertTicketMessage(item);
+            if (_streamingReply?.MessageId == item.Id)
+            {
+                _streamingReply = null;
+            }
+            await Load();
+            _shouldScrollToBottom = true;
+            StateHasChanged();
+        });
+    }
+
+    private void HandleTicketStatusUpdated(TicketStatusUpdatedEvent statusEvent)
+    {
+        if (statusEvent.TicketId != TicketId)
+        {
+            return;
+        }
+
+        _ = InvokeAsync(async () =>
+        {
+            await SyncService.UpdateTicketStatus(statusEvent);
+            await Load();
+            StateHasChanged();
+        });
+    }
+
+    private string GetSenderLabel(TicketMessage msg) => msg.Sender switch
+    {
+        TicketMessageSender.User => IsAdmin ? "Customer" : "You",
+        TicketMessageSender.Admin => IsAdmin ? "You (Admin)" : "Support Admin",
+        TicketMessageSender.Assistant => msg.SourceName ?? "Support Agent",
+        _ => msg.SourceName ?? msg.Sender.ToString()
+    };
+
+    private class ComposerModel
+    {
+        public string? Content { get; set; }
+    }
+
+    private sealed record StreamingBubble(
+        Guid MessageId,
+        string? SourceName, string Text);
+}

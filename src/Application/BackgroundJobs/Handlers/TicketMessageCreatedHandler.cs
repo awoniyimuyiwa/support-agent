@@ -9,6 +9,7 @@ namespace Application.BackgroundJobs.Handlers;
 
 [BackgroundJobHandler(BackgroundJobType.TicketMessageCreated)]
 class TicketMessageCreatedHandler(
+    ITicketEventBroadcaster broadcaster,
     ILogger<TicketMessageCreatedHandler> logger,
     ISupportAgentRunner supportAgentRunner,
     ITicketRepository ticketRepository,
@@ -99,11 +100,12 @@ class TicketMessageCreatedHandler(
 
         var now = timeProvider.GetUtcNow();
         int offsetMs = 0;
+        var persistedMessages = new List<TicketMessageDto>();
 
         foreach (var trace in executionResult.InternalTraces)
         {
             var traceTime = now.AddMilliseconds(offsetMs++);
-            ticketRepository.AddMessage(new TicketMessage(
+            var traceMessage = new TicketMessage(
                 Guid.NewGuid(),
                 trace.Content,
                 trace.Sender,
@@ -112,14 +114,26 @@ class TicketMessageCreatedHandler(
             {
                 CreatedAt = traceTime,
                 UpdatedAt = traceTime
-            });
+            };
+
+            ticketRepository.AddMessage(traceMessage);
+            persistedMessages.Add(new TicketMessageDto(
+                traceMessage.ExternalId,
+                ticket.ExternalId,
+                traceMessage.Content,
+                traceMessage.Sender,
+                traceMessage.SourceName,
+                UserId: null,
+                traceMessage.CreatedAt,
+                traceMessage.UpdatedAt,
+                traceMessage.IsDeleted)); 
         }
 
         if (!string.IsNullOrWhiteSpace(executionResult.FinalReply))
         {
-            var replyTime = now.AddMilliseconds(offsetMs);
-            ticketRepository.AddMessage(new TicketMessage(
-                Guid.NewGuid(),
+            var replyTime = now.AddMilliseconds(offsetMs++);
+            var replyMessage = new TicketMessage(
+                executionResult.ReplyMessageId,
                 executionResult.FinalReply.Trim(),
                 TicketMessageSender.Assistant,
                 ticket,
@@ -127,13 +141,32 @@ class TicketMessageCreatedHandler(
             {
                 CreatedAt = replyTime,
                 UpdatedAt = replyTime
-            });
+            };
+
+            ticketRepository.AddMessage(replyMessage);
+            persistedMessages.Add(new TicketMessageDto(
+                replyMessage.ExternalId,
+                ticket.ExternalId,
+                replyMessage.Content,
+                replyMessage.Sender,
+                replyMessage.SourceName,
+                UserId: null,
+                replyMessage.CreatedAt,
+                replyMessage.UpdatedAt,
+                replyMessage.IsDeleted));
         }
 
         if (offsetMs > 0)
         {
             ticket.UpdatedAt = now.AddMilliseconds(offsetMs);
             await unitOfWork.SaveChanges(cancellationToken);
+
+            foreach (var persisted in persistedMessages)
+            {
+                await broadcaster.BroadcastMessagePersisted(
+                    new TicketMessagePersistedEventDto(persisted),
+                    cancellationToken);
+            }
         }
     }
 }

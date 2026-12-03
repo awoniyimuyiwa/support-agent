@@ -9,6 +9,7 @@ namespace Application.Services;
 
 class TicketService(
     IBackgroundJobManager backgroundJobManager,
+    ITicketEventBroadcaster broadcaster,
     ITicketRepository ticketRepository,
     IUnitOfWork uow,
     IAuditLogManager auditLogManager,
@@ -27,6 +28,10 @@ class TicketService(
             return [];
         }
 
+        var orderedDtos = dtos
+            .OrderBy(x => x.CreatedAt)
+            .ToList();
+
         var ticketIds = dtos
             .Select(d => d.TicketId)
             .Distinct()
@@ -42,7 +47,7 @@ class TicketService(
         var latestMessageByTicket = new Dictionary<Guid, TicketMessage>();
 
         int offsetMs = 0;
-        foreach (var dto in dtos)
+        foreach (var dto in orderedDtos)
         {
             var ticket = idTicketMap[dto.TicketId];
             var sequentialTime = now.AddMilliseconds(offsetMs++);
@@ -79,16 +84,27 @@ class TicketService(
 
         await uow.SaveChanges(cancellationToken);
 
-        return [.. createdMessages.Select(x => new TicketMessageDto(
-            x.Message.ExternalId,
-            x.TicketExternalId,
-            x.Message.Content,
-            x.Message.Sender,
-            x.Message.SourceName,
-            userId,
-            x.Message.CreatedAt,
-            x.Message.UpdatedAt,
-            x.Message.IsDeleted))];
+        var result = createdMessages
+            .Select(t => new TicketMessageDto(
+                t.Message.ExternalId,
+                t.TicketExternalId,
+                t.Message.Content,
+                t.Message.Sender,
+                t.Message.SourceName,
+                UserId: null, // doesn't need to be exposed here
+                t.Message.CreatedAt,
+                t.Message.UpdatedAt,
+                t.Message.IsDeleted))
+        .ToList();
+
+        foreach (var messageDto in result)
+        {
+            await broadcaster.BroadcastMessagePersisted(
+                new TicketMessagePersistedEventDto(messageDto),
+                cancellationToken);
+        }
+
+        return result;
     }
 
     public async Task<IReadOnlyCollection<TicketDto>> Sync(

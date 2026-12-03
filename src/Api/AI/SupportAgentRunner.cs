@@ -2,18 +2,20 @@
 using Domain.Shared;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using System.Text;
 using System.Text.Json;
 
 namespace Api.AI;
 
 public class SupportAgentRunner(
+    ITicketEventBroadcaster broadcaster,
     [FromKeyedServices(Constants.SupportAgentName)] AIAgent supportAgent) : ISupportAgentRunner
 {
     public async Task<SupportAgentExecutionResultDto> GenerateReply(
         SupportAgentExecutionRequestDto request,
         CancellationToken cancellationToken = default)
     {
-        var messages = new List<ChatMessage> 
+        var messages = new List<ChatMessage>
         {
             new(ChatRole.User, $"""
                 Ticket ExternalId: {request.TicketId}
@@ -42,33 +44,95 @@ public class SupportAgentRunner(
             }
         });
 
-        var response = await supportAgent.RunAsync(
-            messages, 
-            options: runOptions,
-            cancellationToken: cancellationToken);
-
+        var replyMessageId = Guid.NewGuid();
+        var fullTextBuilder = new StringBuilder();
         var traces = new List<SupportAgentTraceEntryDto>();
-        foreach (var msg in response.Messages)
+        var callNamesById = new Dictionary<string, string>();
+
+        await foreach (var update in supportAgent.RunStreamingAsync(
+            messages,
+            options: runOptions,
+            cancellationToken: cancellationToken))
         {
-            foreach (var call in msg.Contents.OfType<FunctionCallContent>())
+            if (!string.IsNullOrWhiteSpace(update.Text))
             {
+                fullTextBuilder.Append(update.Text);
+
+                await broadcaster.BroadcastMessageChunk(
+                    new TicketMessageChunkEventDto(
+                        request.TicketId,
+                        replyMessageId,
+                        TicketMessageSender.Assistant,
+                        Constants.SupportAgentName,
+                        update.Text,
+                        false),
+                    cancellationToken);
+            }
+
+            foreach (var call in update.Contents.OfType<FunctionCallContent>())
+            {
+                if (!string.IsNullOrWhiteSpace(call.CallId))
+                {
+                    callNamesById[call.CallId] = call.Name;
+                }
+
+                var content = $"Tool Call: {call.Name}({JsonSerializer.Serialize(call.Arguments)})";
                 traces.Add(new SupportAgentTraceEntryDto(
                     TicketMessageSender.InternalTool,
                     call.Name,
-                    $"Tool Call: {call.Name}({JsonSerializer.Serialize(call.Arguments)})"));
+                    content));
+
+                await broadcaster.BroadcastMessageChunk(
+                    new TicketMessageChunkEventDto(
+                        request.TicketId,
+                        Guid.NewGuid(),
+                        TicketMessageSender.InternalTool,
+                        call.Name,
+                        content,
+                        IsCompleted: true),
+                    cancellationToken); 
             }
 
-            foreach (var result in msg.Contents.OfType<FunctionResultContent>())
+            foreach (var result in update.Contents.OfType<FunctionResultContent>())
             {
+                var toolName = !string.IsNullOrEmpty(result.CallId) && callNamesById.TryGetValue(result.CallId, out var name)
+                    ? name
+                    : result.CallId ?? Constants.SupportAgentName;
+
+                var content = $"Tool Result: {result.Result}";
                 traces.Add(new SupportAgentTraceEntryDto(
                     TicketMessageSender.InternalTool,
-                    result.CallId,
-                    $"Tool Result: {result.Result}"));
+                    toolName,
+                    content));
+
+                await broadcaster.BroadcastMessageChunk(
+                    new TicketMessageChunkEventDto(
+                        request.TicketId,
+                        Guid.NewGuid(),
+                        TicketMessageSender.InternalTool,
+                        toolName,
+                        content,
+                        IsCompleted: true),
+                    cancellationToken);
             }
         }
 
+        if (fullTextBuilder.Length > 0)
+        {
+            await broadcaster.BroadcastMessageChunk(
+                new TicketMessageChunkEventDto(
+                    request.TicketId,
+                    replyMessageId,
+                    TicketMessageSender.Assistant,
+                    Constants.SupportAgentName,
+                    string.Empty,
+                    IsCompleted: true),
+                cancellationToken);
+        }
+
         return new SupportAgentExecutionResultDto(
-            response.Text ?? string.Empty,
+            replyMessageId,
+            fullTextBuilder.ToString(),
             Constants.SupportAgentName,
             traces);
     }

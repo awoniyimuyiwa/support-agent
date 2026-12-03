@@ -3,7 +3,6 @@ using Domain.Shared;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.EntityFrameworkCore;
 using SqliteWasmHelper;
-using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -83,9 +82,17 @@ public class SyncService(
     public Task<bool> CreateDocumentVersions(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
-        => Create<DocumentVersion, CreateDocumentVersionRequest>(
+        => Create(
+            querySelector: ctx => ctx.DocumentVersions
+                .Include(x => x.StoredFile)
+                .Where(x => x.SyncStatus == SyncStatus.PendingInsert
+                    && x.StoredFile != null    
+                    && x.StoredFile.ServerFileId != null
+                    && string.IsNullOrWhiteSpace(x.SerializedErrors)),
+
             mapToRequest: entities => new CreateDocumentVersionRequest([.. entities
-                .OrderBy(x => x.Id) // Ensure deterministic order
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id) // Ensure deterministic order
                 .Select(x => new CreateDocumentVersionRequestItem(
                     x.Id,
                     x.ContentHash,
@@ -98,6 +105,34 @@ public class SyncService(
 
             batchId,
             cancellationToken);
+
+    public async Task<bool> CreateTicketMessages(
+        Guid? batchId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var isAdmin = await authStateProvider.IsAdmin();
+
+        return await Create(
+            querySelector: ctx => ctx.TicketMessages
+                .Where(x => x.SyncStatus == SyncStatus.PendingInsert
+                    && string.IsNullOrWhiteSpace(x.SerializedErrors)),
+
+            mapToRequest: entities => new CreateTicketMessageRequest([.. entities
+                 .OrderBy(x => x.CreatedAt)
+                 .ThenBy(x => x.Id)
+                 .Select(x => new CreateTicketMessageRequestItem(
+                     x.Id,
+                     x.TicketId,
+                     x.Content,
+                     new DateTimeOffset(x.CreatedAt)))]),
+
+            apiCall: isAdmin
+                ? apiClient.CreateAdminTicketMessages
+                : apiClient.CreateTicketMessages,
+
+            batchId,
+            cancellationToken);
+    }
 
     public Task FetchDocumentDeltas(CancellationToken cancellationToken = default)
         => FetchDeltas(
@@ -246,6 +281,42 @@ public class SyncService(
             cancellationToken);
     }
 
+    public async Task FetchTicketMessageDeltas(CancellationToken cancellationToken = default)
+    {
+        var isAdmin = await authStateProvider.IsAdmin();
+
+        await FetchDeltas(
+            apiCall: (next, token) => isAdmin
+                ? apiClient.StreamAllTicketMessageDeltas(next, ticketId: null, token)
+                : apiClient.StreamTicketMessageDeltas(next, ticketId: null, token),
+            dbSetSelector: ctx => ctx.TicketMessages,
+
+            updateAction: (clientRecord, serverRecord) =>
+            {
+                clientRecord.Content = serverRecord.Content;
+                clientRecord.Sender = serverRecord.Sender;
+                clientRecord.SourceName = serverRecord.SourceName;
+                clientRecord.CreatedAt = serverRecord.CreatedAt.DateTime;
+                clientRecord.UpdatedAt = serverRecord.UpdatedAt.DateTime;
+                clientRecord.IsDeleted = serverRecord.IsDeleted;
+            },
+
+            createFunc: (TicketMessageSyncItem tm) => new TicketMessage
+            {
+                Id = tm.Id,
+                TicketId = tm.TicketId,
+                Content = tm.Content,
+                Sender = tm.Sender,
+                SourceName = tm.SourceName,
+                CreatedAt = tm.CreatedAt.DateTime,
+                UpdatedAt = tm.UpdatedAt.DateTime,
+                IsDeleted = tm.IsDeleted,
+                SyncStatus = SyncStatus.Synced
+            },
+
+            cancellationToken);
+    }
+
     public Task<(IReadOnlyCollection<(Document Client, Document Server)> Conflicts, bool HasMore)> SyncDocuments(
         Guid? batchId = null,
         CancellationToken cancellationToken = default)
@@ -253,7 +324,8 @@ public class SyncService(
             batchId,
 
             mapToRequest: items => new DocumentSyncRequest([.. items
-                .OrderBy(x => x.Id) // Ensure deterministic order
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id) // Ensure deterministic order
                 .Select(x => new DocumentSyncItem(
                     x.Id,
                     x.DocumentCategoryId,
@@ -288,7 +360,8 @@ public class SyncService(
             batchId,
 
             mapToRequest: items => new DocumentCategorySyncRequest([.. items
-                .OrderBy(x => x.Id)
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id)
                 .Select(x => new DocumentCategorySyncItem(
                     x.Id,
                     x.Description,
@@ -324,7 +397,8 @@ public class SyncService(
             batchId,
 
             mapToRequest: items => new DocumentVersionSyncRequest([.. items
-                .OrderBy(x => x.Id) // Ensure deterministic order
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id)
                 .Select(x => new DocumentVersionSyncRequestItem(
                     x.Id,
                     x.UpdatedAt,
@@ -362,7 +436,8 @@ public class SyncService(
             batchId,
 
             mapToRequest: items => isAdmin ? (object)new FullTicketSyncRequest([.. items
-                .OrderBy(x => x.Id)
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id)
                 .Select(x => new FullTicketSyncRequestItem(
                     x.Id,
                     x.Description,
@@ -479,19 +554,97 @@ public class SyncService(
             batchId,
             cancellationToken);
 
+    public async Task UpdateTicketStatus(
+        TicketStatusUpdatedEvent statusEvent,
+        CancellationToken cancellationToken = default)
+    {
+        using var context = await dbFactory.CreateDbContextAsync();
+
+        var ticket = await context.Tickets
+            .FirstOrDefaultAsync(t => t.Id == statusEvent.TicketId, cancellationToken);
+
+        if (ticket is null)
+        {
+            return;
+        }
+
+        // Do not overwrite if the user has pending offline edits to this ticket,
+        // or if the status is already up to date
+        if (ticket.SyncStatus != SyncStatus.Synced 
+            || ticket.Status == statusEvent.Status)
+        {
+            return;
+        }
+
+        ticket.Status = statusEvent.Status;
+        ticket.UpdatedAt = statusEvent.UpdatedAt.DateTime;
+        ticket.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+
+        await context.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task UpsertTicketMessage(
+        TicketMessageSyncItem item,
+        CancellationToken cancellationToken = default)
+    {
+        using var context = await dbFactory.CreateDbContextAsync();
+
+        var existing = await context.TicketMessages
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(m => m.Id == item.Id, cancellationToken);
+
+        if (item.IsDeleted)
+        {
+            if (existing is not null)
+            {
+                context.TicketMessages.Remove(existing);
+                await context.SaveChangesAsync(cancellationToken);
+            }
+
+            return;
+        }
+
+        if (existing is null)
+        {
+            context.TicketMessages.Add(new TicketMessage
+            {
+                Id = item.Id,
+                TicketId = item.TicketId,
+                Content = item.Content,
+                Sender = item.Sender,
+                SourceName = item.SourceName,
+                CreatedAt = item.CreatedAt.DateTime,
+                UpdatedAt = item.UpdatedAt.DateTime,
+                IsDeleted = false,
+                SyncStatus = SyncStatus.Synced,
+                LocalConcurrencyStamp = Guid.NewGuid().ToString()
+            });
+        }
+        else
+        {
+            existing.Content = item.Content;
+            existing.Sender = item.Sender;
+            existing.SourceName = item.SourceName;
+            existing.CreatedAt = item.CreatedAt.DateTime;
+            existing.UpdatedAt = item.UpdatedAt.DateTime;
+            existing.IsDeleted = false;
+            existing.SyncStatus = SyncStatus.Synced;
+            existing.SerializedErrors = null;
+            existing.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+        }
+
+        await context.SaveChangesAsync(cancellationToken);
+    }
+
     private async Task<bool> Create<TEntity, TRequest>(
+        Func<ApplicationDbContext, IQueryable<TEntity>> querySelector,
         Func<IReadOnlyCollection<TEntity>, TRequest> mapToRequest,
         Func<TRequest, Guid, CancellationToken, Task<HttpResponseMessage>> apiCall,
         Guid? batchId,
-        CancellationToken cancellationToken) where TEntity : class, IHasFile
+        CancellationToken cancellationToken) where TEntity : class, ISyncableEntity
     {
         var (activeBatchId, pendingItems) = await GetOrCreateSyncBatch(
-            querySelector: ctx => ctx.Set<TEntity>()
-                .Include(x => x.StoredFile)
-                .Where(x => x.SyncStatus == SyncStatus.PendingInsert
-                            && x.StoredFile != null
-                            && x.StoredFile.ServerFileId != null
-                            && string.IsNullOrWhiteSpace(x.SerializedErrors)),
+            querySelector,
             mapToRequest,
             SyncType.Create,
             batchId,
@@ -658,9 +811,7 @@ public class SyncService(
                 {
                     if (item.IsDeleted)
                     {
-                        clientRecord.IsDeleted = true;
-                        clientRecord.SyncStatus = SyncStatus.Synced;
-                        clientRecord.LocalConcurrencyStamp = Guid.NewGuid().ToString();
+                        dbSet.Remove(clientRecord);
                         continue;
                     }
 
@@ -950,7 +1101,8 @@ public class SyncService(
 
                 var entities = await querySelector(context)
                     .Where(x => entityIds.Contains(x.Id))
-                    .OrderBy(x => x.Id)
+                    .OrderBy(x => x.CreatedAt)
+                    .ThenBy(x => x.Id)
                     .ToListAsync(cancellationToken);
 
                 if (entities.Count == entityIds.Count
@@ -995,7 +1147,8 @@ public class SyncService(
         }
 
         var entities = await query
-            .OrderBy(x => x.Id)
+            .OrderBy(x => x.CreatedAt)
+            .ThenBy(x => x.Id)
             .Take(Api.Contracts.Constants.MaxLengthOfList)
             .ToListAsync(cancellationToken);
         if (entities.Count == 0) { return entities; }

@@ -1,7 +1,6 @@
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Http.Resilience;
-using Polly;
 using SqliteWasmHelper;
 using Web.Client.Data;
 using Web.Client.Extensions;
@@ -47,6 +46,12 @@ builder.Services.AddSqliteWasmDbContextFactory<ApplicationDbContext>(options =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<SyncStateProvider>();
 builder.Services.AddScoped<SyncService>();
+builder.Services.AddScoped(sp =>
+{
+    var navigationManager = sp.GetRequiredService<NavigationManager>();
+    var hubUri = new Uri(new Uri(navigationManager.BaseUri), "/api/hubs/tickets");
+    return new TicketHubClient(hubUri);
+});
 
 var host = builder.Build();
 

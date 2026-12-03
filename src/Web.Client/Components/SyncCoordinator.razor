@@ -170,12 +170,15 @@
 
     private bool _isResolvingConflict;
 
+    private bool _syncQueued;
+
     public async ValueTask DisposeAsync()
     {
         _isDisposed = true;
         _cts?.Cancel();
         _cts?.Dispose();
         _refreshTimer?.Dispose();
+        SyncState.OnSyncRequested -= HandleSyncRequested;
 
         if (OperatingSystem.IsBrowser())
         {
@@ -323,6 +326,12 @@
             if (!_isDisposed)
             {
                 StateHasChanged();
+
+                if (_syncQueued && _isOnline)
+                {
+                    _syncQueued = false;
+                    _ = TriggerLockedSync(0);
+                }
             }
         }
     }
@@ -330,6 +339,8 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender || _isDisposed) { return; }
+
+        SyncState.OnSyncRequested += HandleSyncRequested;
 
         try
         {
@@ -511,6 +522,7 @@
             StateHasChanged();
 
             await SyncService.FetchTicketDeltas(token);
+            await SyncService.FetchTicketMessageDeltas(token);
             if (authState.User.IsAdmin)
             {
                 await SyncService.FetchDocumentCategoryDeltas(token);
@@ -546,6 +558,39 @@
         }
     }
 
+    private async Task HandleSyncRequested()
+    {
+        if (!_isOnline
+            || _isDisposed
+            || _isResolvingConflict)
+        {
+            return;
+        }
+
+        if (_isSyncing || _isRefreshing)
+        {
+            _syncQueued = true;
+            return;
+        }
+
+        var authState = await AuthStateProvider.GetAuthenticationStateAsync();
+
+        if (!authState.User.IsAuthenticated
+            || _isDisposed
+            || _isRefreshing)
+        {
+            return;
+        }
+
+        if (_isSyncing)
+        {
+            _syncQueued = true;
+            return;
+        }
+
+        await TriggerLockedSync(0);
+    }
+
     private async Task ResumeBatch(SyncBatch batch, CancellationToken cancellationToken)
     {
         List<Guid> entityIds;
@@ -579,7 +624,9 @@
         else if (batch.EntityTypeName == nameof(DocumentVersion))
             hasEntities = await dbContext.DocumentVersions.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
         else if (batch.EntityTypeName == nameof(Ticket))
-            hasEntities = await dbContext.Tickets.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
+            hasEntities = await dbContext.Tickets.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);       
+        else if (batch.EntityTypeName == nameof(TicketMessage))
+            hasEntities = await dbContext.TicketMessages.AnyAsync(x => entityIds.Contains(x.Id), cancellationToken);
 
         if (!hasEntities)
         {
@@ -599,7 +646,11 @@
         {
             if (batch.EntityTypeName == nameof(DocumentVersion))
             {
-                await SyncService.CreateDocumentVersions(batch.Id, cancellationToken);
+                await SyncService.CreateDocumentVersions(batch.Id, cancellationToken); 
+            }
+            else if (batch.EntityTypeName == nameof(TicketMessage))
+            {
+                await SyncService.CreateTicketMessages(batch.Id, cancellationToken);
             }
         }
         else if (batch.Type == SyncType.Sync)
@@ -688,7 +739,12 @@
 
     private async Task<bool> RunSync(CancellationToken cancellationToken)
     {
-        return await SyncTickets(batchId: null, cancellationToken);
+        var hasMoreData = false;
+
+        hasMoreData |= await SyncTickets(batchId: null, cancellationToken);
+        hasMoreData |= await SyncTicketMessages(batchId: null, cancellationToken);
+
+        return hasMoreData;
     }
 
     private async Task<bool> RunAllSync(CancellationToken cancellationToken)
@@ -703,7 +759,7 @@
 
         hasMoreData |= await SyncService.UploadDocumentVersionFiles(batchId: null, cancellationToken);
         hasMoreData |= await SyncService.CreateDocumentVersions(batchId: null, cancellationToken);
-
+      
         hasMoreData |= await SyncDocumentVersions(batchId: null, cancellationToken);
         if (_showDocumentVersionModal) return true;
 
@@ -721,6 +777,13 @@
         }
 
         await SyncService.FetchTicketDeltas(cancellationToken);
+        return hasMore;
+    }
+
+    private async Task<bool> SyncTicketMessages(Guid? batchId, CancellationToken cancellationToken)
+    {
+        var hasMore = await SyncService.CreateTicketMessages(batchId, cancellationToken);
+        await SyncService.FetchTicketMessageDeltas(cancellationToken);
         return hasMore;
     }
 

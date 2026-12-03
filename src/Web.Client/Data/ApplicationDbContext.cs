@@ -18,6 +18,8 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
 
     public DbSet<Ticket> Tickets => Set<Ticket>();
 
+    public DbSet<TicketMessage> TicketMessages => Set<TicketMessage>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -107,6 +109,14 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
             b.HasIndex(t => new { t.Status, t.Priority });
         });
 
+        modelBuilder.Entity<TicketMessage>(b =>
+        {
+            b.Property(m => m.Sender).HasConversion<byte>();
+            
+            // Fast conversation timeline lookup for a specific ticket
+            b.HasIndex(m => new { m.TicketId, m.CreatedAt });
+        });
+
         // Map the tracking SyncStatus enum values as direct integers or bytes
         var syncableEntityTypes = modelBuilder.Model.GetEntityTypes()
             .Where(et => typeof(ISyncableEntity).IsAssignableFrom(et.ClrType))
@@ -130,6 +140,22 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
             entityBuilder.Property(nameof(ISyncableEntity.LocalConcurrencyStamp))
                .IsConcurrencyToken()
                .HasMaxLength(Domain.Shared.Constants.StringMaxLength);
+        }
+
+        var storedFileTypes = modelBuilder.Model.GetEntityTypes()
+            .Where(et => typeof(IHasFile).IsAssignableFrom(et.ClrType))
+            .Select(et => et.ClrType);
+
+        foreach (var entityType in storedFileTypes)
+        {
+            var entityBuilder = modelBuilder.Entity(entityType);
+
+            entityBuilder.HasOne(typeof(StoredFile), nameof(IHasFile.StoredFile))
+                .WithMany()
+                .HasForeignKey(nameof(IHasFile.StoredFileId))
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entityBuilder.HasIndex(nameof(IHasFile.StoredFileId));
         }
     }
 }

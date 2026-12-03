@@ -17,5 +17,22 @@ public class ConfigureBearerTokenOptions(ISecureDataFormat<AuthenticationTicket>
         options.BearerTokenProtector = secureDataFormat;
 
         options.RefreshTokenProtector = secureDataFormat;
+
+        var existingOnMessageReceived = options.Events.OnMessageReceived;
+        options.Events.OnMessageReceived = async context =>
+        {
+            await existingOnMessageReceived(context);
+
+            if (string.IsNullOrWhiteSpace(context.Token))
+            {
+                var accessToken = context.Request.Query["access_token"];
+
+                if (!string.IsNullOrWhiteSpace(accessToken)
+                    && context.HttpContext.Request.Path.StartsWithSegments("/api/hubs"))
+                {
+                    context.Token = accessToken;
+                }
+            }
+        };
     }
 }

@@ -42,7 +42,8 @@ public static class TicketActions
                 .Select(i => new CreateTicketMessageDto(
                     i.Id,
                     i.TicketId,
-                    i.Content))
+                    i.Content,
+                    i.CreatedAt))
                 .ToList();
 
             var created = await ticketService.AddMessages(
